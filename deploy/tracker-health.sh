@@ -124,15 +124,15 @@ echo "$PM2_OUT"
 echo ""
 echo "--- 4. Logs de rift-tracker-backend ---"
 LOGS_OUT=$(python3 - <<'PY'
-import os
+import json, os
 
+state_path = "/var/tmp/tracker-health.last"
 logs = {
     "error": "/root/.pm2/logs/rift-tracker-backend-error.log",
     "out": "/root/.pm2/logs/rift-tracker-backend-out.log",
 }
 
-totals = {"SQLITE_BUSY": 0, "Insert failed": 0, "Aborted (fail-closed)": 0}
-cb_3000 = 0
+totals = {"SQLITE_BUSY": 0, "Insert failed": 0, "Aborted (fail-closed)": 0, "cb_3000": 0}
 missing = []
 
 for label, path in logs.items():
@@ -148,20 +148,61 @@ for label, path in logs.items():
     totals["SQLITE_BUSY"] += busy
     totals["Insert failed"] += ins
     totals["Aborted (fail-closed)"] += aborted
-    cb_3000 += cb
+    totals["cb_3000"] += cb
     print(f"  {label} ({path}, {len(lines)} líneas): SQLITE_BUSY={busy}, Insert failed={ins}, Aborted (fail-closed)={aborted}, Circuit Breaker] Opened (últimas 3000)={cb}")
 
-print(f"  Total: SQLITE_BUSY={totals['SQLITE_BUSY']}, Insert failed={totals['Insert failed']}, Aborted (fail-closed)={totals['Aborted (fail-closed)']}, Circuit Breaker] Opened (últimas 3000 por log)={cb_3000}")
+prev = None
+if os.path.exists(state_path):
+    try:
+        with open(state_path, "r", encoding="utf-8") as sf:
+            parsed = json.load(sf)
+            if isinstance(parsed, dict):
+                prev = parsed
+    except Exception:
+        prev = None
+
+def fmt_delta(key):
+    if prev is None or key not in prev:
+        return "sin ref."
+    d = totals[key] - int(prev[key])
+    return f"+{d}" if d >= 0 else str(d)
+
+print(
+    "  Total: "
+    f"SQLITE_BUSY={totals['SQLITE_BUSY']} ({fmt_delta('SQLITE_BUSY')}), "
+    f"Insert failed={totals['Insert failed']} ({fmt_delta('Insert failed')}), "
+    f"Aborted (fail-closed)={totals['Aborted (fail-closed)']} ({fmt_delta('Aborted (fail-closed)')}), "
+    f"Circuit Breaker] Opened (últimas 3000 por log)={totals['cb_3000']} ({fmt_delta('cb_3000')})"
+)
+
+fd = os.open(state_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as sf:
+        json.dump(totals, sf)
+        sf.write("\n")
+finally:
+    os.chmod(state_path, 0o600)
 
 warnings = []
 if missing:
     warnings.append("faltan logs: " + ", ".join(missing))
-if totals["SQLITE_BUSY"] > 0:
-    warnings.append(f"SQLITE_BUSY={totals['SQLITE_BUSY']}")
-if totals["Aborted (fail-closed)"] > 0:
-    warnings.append(f"Aborted (fail-closed)={totals['Aborted (fail-closed)']}")
 
-print("Veredicto: " + ("AVISO: " + "; ".join(warnings) if warnings else "OK"))
+if prev is None:
+    if warnings:
+        print("Veredicto: AVISO: " + "; ".join(warnings))
+    else:
+        print("Veredicto: OK (sin referencia previa)")
+else:
+    for key, label in [
+        ("SQLITE_BUSY", "SQLITE_BUSY"),
+        ("Insert failed", "Insert failed"),
+        ("Aborted (fail-closed)", "Aborted (fail-closed)"),
+        ("cb_3000", "Circuit Breaker] Opened"),
+    ]:
+        d = totals[key] - int(prev.get(key, 0))
+        if d > 0:
+            warnings.append(f"{label} +{d}")
+    print("Veredicto: " + ("AVISO: incrementos desde ejecución anterior (" + ", ".join(warnings) + ")" if warnings else "OK"))
 PY
 )
 echo "$LOGS_OUT"
