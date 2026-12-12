@@ -1,11 +1,25 @@
-require('dotenv').config({ override: true });
+const path = require('path');
+require('dotenv').config({ path: path.resolve(__dirname, '.env'), override: true });
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
 const db = require('./db');
 const sqlite3 = require('sqlite3').verbose();
-const path = require('path');
 const fs = require('fs');
+const {
+  esc,
+  setMeta,
+  setTitle,
+  setCanonical,
+  stripClientScripts,
+  serializeJsonLd,
+  buildCanonicalUrl,
+  getTemplateHtml,
+  getDdragonVersion,
+  isAllowlisted,
+  getAllowlistEntries,
+  getResolvedAllowlistEntries
+} = require('./seo-utils');
 
 // Connection to soloq_challenge SQLite database for Leaderboard integration
 const candidateSoloqPaths = [
@@ -410,52 +424,55 @@ const pruneTimer = setInterval(() => {
 }, 15 * 60 * 1000);
 if (pruneTimer.unref) pruneTimer.unref();
 
+function cleanRiotIdPart(s) {
+  return String(s || '').replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '').trim();
+}
+
 async function getLocalSummonerFallback(region, gameName, tagLine) {
-  const normRegion = region.trim().toLowerCase();
-  const normName = gameName.trim().toLowerCase();
-  const normTag = tagLine.trim().toLowerCase();
+  const normRegion = cleanRiotIdPart(region).toLowerCase();
+  const normName = cleanRiotIdPart(gameName).toLowerCase();
+  const normTag = cleanRiotIdPart(tagLine).toLowerCase();
   const cacheKey = `${normRegion}:${normName}:${normTag}`;
 
   // 1. Any cached summoner row (ignore TTL)
   const cachedRow = await db.get('SELECT summoner_data FROM summoners WHERE riot_id = ?', [cacheKey]);
   if (cachedRow && cachedRow.summoner_data) {
-    return JSON.parse(cachedRow.summoner_data);
+    const parsed = JSON.parse(cachedRow.summoner_data);
+    return { ...parsed, _fromSummoners: true };
   }
 
-  // 2. Check summoner_directory + player_ranks
+  // 2. Check summoner_directory + player_ranks (never invent summonerLevel, profileIconId, LP, or W/L)
   const dirRow = await db.get(
-    'SELECT game_name, tag_line, puuid, region, last_champ, last_kda, last_win, last_level FROM summoner_directory WHERE riot_id = ? OR (region = ? AND LOWER(game_name) = ? AND LOWER(tag_line) = ?)',
+    'SELECT game_name, tag_line, puuid, region, last_champ, last_kda, last_win FROM summoner_directory WHERE riot_id = ? OR (region = ? AND LOWER(game_name) = ? AND LOWER(tag_line) = ?)',
     [cacheKey, normRegion, normName, normTag]
   );
   if (dirRow && dirRow.puuid) {
     let soloRank = null;
-    try {
-      const rankRow = await db.get('SELECT solo_tier, solo_rank FROM player_ranks WHERE puuid = ?', [dirRow.puuid]);
-      if (rankRow && rankRow.solo_tier && rankRow.solo_tier !== 'UNRANKED') {
-        soloRank = { tier: rankRow.solo_tier, rank: rankRow.solo_rank, leaguePoints: 0, wins: 0, losses: 0, winRate: 50 };
-      }
-    } catch (e) {}
+    const rankRow = await db.get('SELECT solo_tier, solo_rank FROM player_ranks WHERE puuid = ?', [dirRow.puuid]);
+    if (rankRow && rankRow.solo_tier && rankRow.solo_tier !== 'UNRANKED') {
+      soloRank = { tier: rankRow.solo_tier, rank: rankRow.solo_rank };
+    }
 
     return {
       puuid: dirRow.puuid,
       gameName: dirRow.game_name || gameName,
       tagLine: dirRow.tag_line || tagLine,
-      profileIconId: 29,
-      summonerLevel: dirRow.last_level || 30,
+      profileIconId: null,
+      summonerLevel: null,
       ranks: { solo: soloRank, flex: null },
       masteries: [],
       lastMatchSummary: dirRow.last_champ ? {
         championName: dirRow.last_champ,
-        kda: dirRow.last_kda || '0/0/0',
-        win: dirRow.last_win === 1
-      } : null
+        kda: dirRow.last_kda || null,
+        win: (dirRow.last_win === 0 || dirRow.last_win === 1) ? dirRow.last_win === 1 : null
+      } : null,
+      _fromSummoners: false
     };
   }
   return null;
 }
 
 // 1. Search Summoner (Account-v1 + Summoner-v4 + League-v4) - with 5 min Cache
-function cleanRiotIdPart(s) { return String(s || '').replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '').trim(); }
 app.get('/api/summoner/:region/:gameName/:tagLine', async (req, res) => {
   const { region } = req.params;
   const gameName = cleanRiotIdPart(req.params.gameName);
@@ -463,9 +480,9 @@ app.get('/api/summoner/:region/:gameName/:tagLine', async (req, res) => {
   const { platform, route } = getRegionSettings(region);
   const forceRefresh = req.query.refresh === 'true';
 
-  const normalizedGameName = gameName.trim().toLowerCase();
-  const normalizedTagLine = tagLine.trim().toLowerCase();
-  const normalizedRegion = region.trim().toLowerCase();
+  const normalizedGameName = gameName.toLowerCase();
+  const normalizedTagLine = tagLine.toLowerCase();
+  const normalizedRegion = cleanRiotIdPart(region).toLowerCase();
   const cacheKey = `${normalizedRegion}:${normalizedGameName}:${normalizedTagLine}`;
 
   const isBot = isBotRequest(req);
@@ -1218,7 +1235,7 @@ app.get('/api/matches/:region/:puuid', async (req, res) => {
     if (isCancelled()) return;
     res.json(matchesWithPlayerStats);
 
-    // Auto-prune old cache entries with cooldown to prevent SQLite from filling the 8.7GB disk
+    // Auto-prune old cache entries occasionally to prevent SQLite from filling the 8.7GB disk
     if (missMatchIds.length > 0) {
       pruneDatabaseCache().catch(() => {});
     }
@@ -1506,57 +1523,9 @@ app.get('/api/summoner-directory/search', async (req, res) => {
   }
 });
 
-// 4. Generate dynamic capped sitemap for SEO (High quality profiles only, capped at 2500 to avoid scraper amplification)
-app.get('/api/sitemap.xml', async (req, res) => {
-  const MAX_SITEMAP_PROFILES = 2500;
-
-  try {
-    const qualityFilter = `
-      (
-        puuid IN (SELECT puuid FROM summoners)
-        OR puuid IN (SELECT puuid FROM player_ranks WHERE solo_tier IS NOT NULL AND solo_tier != 'UNRANKED')
-        OR puuid IN (SELECT puuid FROM player_season_matches GROUP BY puuid HAVING COUNT(match_id) >= 3)
-      )
-      AND game_name IS NOT NULL AND TRIM(game_name) != ''
-      AND tag_line IS NOT NULL AND TRIM(tag_line) != ''
-    `;
-
-    const rows = await db.all(`
-      SELECT
-        TRIM(game_name) as game_name,
-        TRIM(tag_line) as tag_line,
-        LOWER(TRIM(region)) as region
-      FROM summoner_directory
-      WHERE ${qualityFilter}
-      GROUP BY LOWER(TRIM(game_name)), LOWER(TRIM(tag_line))
-      ORDER BY MAX(rowid) DESC
-      LIMIT ?
-    `, [MAX_SITEMAP_PROFILES]);
-    
-    const todayStr = new Date().toISOString().split('T')[0];
-    let xml = `<?xml version="1.0" encoding="UTF-8"?>\n`;
-    xml += `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n`;
-    xml += `  <url>\n    <loc>https://tracker.chupachotas.es/</loc>\n    <lastmod>${todayStr}</lastmod>\n    <changefreq>daily</changefreq>\n    <priority>1.0</priority>\n  </url>\n`;
-    
-    rows.forEach(row => {
-      if (!row.game_name || !row.tag_line) return;
-      const cleanName = row.game_name.trim();
-      const cleanTag = row.tag_line.trim();
-      if (!cleanName || !cleanTag) return;
-      const encodedName = encodeURIComponent(cleanName);
-      const encodedTag = encodeURIComponent(cleanTag);
-      const reg = row.region || 'euw';
-      xml += `  <url>\n    <loc>https://tracker.chupachotas.es/${reg}/${encodedName}-${encodedTag}</loc>\n    <lastmod>${todayStr}</lastmod>\n    <changefreq>weekly</changefreq>\n    <priority>0.8</priority>\n  </url>\n`;
-    });
-    
-    xml += `</urlset>`;
-    
-    res.header('Content-Type', 'application/xml');
-    res.send(xml);
-  } catch (error) {
-    console.error('Error generating sitemap:', error.message);
-    res.status(500).send('Error generating sitemap');
-  }
+// 4. Static sitemap redirect (301 to /sitemap.xml)
+app.get('/api/sitemap.xml', (req, res) => {
+  res.redirect(301, 'https://tracker.chupachotas.es/sitemap.xml');
 });
 
 // soloq_challenge integration helper and endpoint
@@ -1645,83 +1614,184 @@ const BOT_QUEUE_NAMES = {
   430: 'Normal Blind',
   490: 'Quickplay',
   700: 'Clash',
+  710: 'Ranked 5s',
   1700: 'Arena'
 };
 
-function getTemplateHtml() {
-  const candidates = [
-    '/var/www/tracker/index.html',
-    path.resolve(__dirname, '../frontend/dist/index.html'),
-    path.resolve(__dirname, '../frontend/index.html')
-  ];
-  for (const p of candidates) {
-    if (fs.existsSync(p)) {
-      return fs.readFileSync(p, 'utf8');
-    }
-  }
-  return '<!doctype html><html lang="es"><head><meta charset="UTF-8"><title>Chupachotas Tracker</title></head><body><div id="root"></div></body></html>';
+function renderBot404Html(cleanRegion, cleanGameName, cleanTagLine) {
+  const notFoundTitle = 'Invocador no encontrado - Chupachotas Tracker';
+  const notFoundDesc = 'El perfil solicitado no se encuentra registrado en Chupachotas Tracker.';
+  let html = stripClientScripts(getTemplateHtml());
+  html = html.replace(/<link\s+[^>]*?\brel\s*=\s*["']canonical["'][^>]*>\s*/gi, () => '');
+  html = setTitle(html, notFoundTitle);
+  html = setMeta(html, 'name', 'description', notFoundDesc);
+  html = setMeta(html, 'property', 'og:title', notFoundTitle);
+  html = setMeta(html, 'property', 'og:description', notFoundDesc);
+  html = setMeta(html, 'name', 'robots', 'noindex, follow');
+
+  const who = (cleanGameName && cleanTagLine)
+    ? `<strong>${esc(cleanGameName)}#${esc(cleanTagLine)}</strong>`
+    : 'solicitado';
+  const notFoundBody = `<div id="root">
+      <main style="max-width:800px;margin:3rem auto;padding:2rem;color:#e2e8f0;font-family:sans-serif;text-align:center;">
+        <h1 style="font-size:2rem;margin-bottom:1rem;color:#f87171;">404 - Invocador no encontrado</h1>
+        <p style="font-size:1.1rem;line-height:1.6;color:#94a3b8;">
+          El invocador ${who} no se encuentra registrado en la base de datos local del servidor <strong>${esc(cleanRegion.toUpperCase())}</strong>.
+        </p>
+        <p style="margin-top:2rem;">
+          <a href="/" style="color:#00d2ff;text-decoration:none;">&larr; Volver a Chupachotas Tracker</a>
+        </p>
+      </main>
+    </div>`;
+
+  return html.replace('<div id="root"></div>', () => notFoundBody);
 }
+
+app.get('/api/bot-seo-home', async (req, res) => {
+  try {
+    const homeTitle = 'Chupachotas Tracker - Estadísticas e Historial de League of Legends (EUW)';
+    const homeDesc = 'Plataforma de auditoría y estadísticas de partidas de League of Legends en EUW. Consulta historiales, KDA, winrate, campeones y clasificación.';
+    const homeCanonical = 'https://tracker.chupachotas.es/';
+    const allowlist = await getResolvedAllowlistEntries(db);
+
+    const linksHtml = allowlist.map(item => {
+      const href = buildCanonicalUrl(item.region, item.gameName, item.tagLine);
+      return `<li><a href="${esc(href)}" style="color:#38bdf8;text-decoration:none;">${esc(item.gameName)}#${esc(item.tagLine)}</a></li>`;
+    }).join('');
+
+    const navSection = `<nav aria-label="Perfiles destacados" style="margin-top:2rem;background:#1e293b;padding:1.25rem;border-radius:8px;">
+          <h2 style="font-size:1.3rem;margin-top:0;color:#f8fafc;">Perfiles Destacados</h2>
+          ${linksHtml ? `<ul style="display:flex;flex-wrap:wrap;gap:0.75rem 1.25rem;list-style:none;padding:0;margin:0;">${linksHtml}</ul>` : '<p style="margin:0;color:#94a3b8;">Busca un invocador por su Riot ID (Nombre#TAG) para consultar su perfil.</p>'}
+        </nav>`;
+
+    const ssrHomeBody = `<div id="root">
+      <main style="max-width:960px;margin:2rem auto;padding:1.5rem;color:#e2e8f0;font-family:sans-serif;">
+        <header style="margin-bottom:2rem;padding-bottom:1.5rem;border-bottom:1px solid #334155;">
+          <h1 style="margin:0 0 0.5rem 0;font-size:2rem;color:#f8fafc;">Chupachotas Tracker</h1>
+          <p style="margin:0;color:#94a3b8;">${esc(homeDesc)}</p>
+        </header>
+        ${navSection}
+      </main>
+    </div>`;
+
+    let html = stripClientScripts(getTemplateHtml());
+    html = setTitle(html, homeTitle);
+    html = setMeta(html, 'name', 'description', homeDesc);
+    html = setMeta(html, 'property', 'og:title', homeTitle);
+    html = setMeta(html, 'property', 'og:description', homeDesc);
+    html = setMeta(html, 'name', 'robots', 'index, follow');
+    html = setCanonical(html, homeCanonical);
+    html = html.replace('<div id="root"></div>', () => ssrHomeBody);
+
+    res.send(html);
+  } catch (error) {
+    res.set('Retry-After', '120');
+    res.status(503).send('Service Unavailable');
+  }
+});
 
 app.get('/api/bot-seo/:region/:gameName/:tagLine', async (req, res) => {
   const { region, gameName, tagLine } = req.params;
-  const cleanRegion = (region || 'euw').trim().toLowerCase();
-  const cleanGameName = (gameName || '').trim();
-  const cleanTagLine = (tagLine || '').trim();
+  const rawRegion = String(region || 'euw').trim();
+  const cleanRegion = rawRegion.toLowerCase();
+  const cleanGameName = String(gameName || '').trim();
+  const cleanTagLine = String(tagLine || '').trim();
 
   if (!cleanGameName || !cleanTagLine) {
-    let html = getTemplateHtml();
-    html = html.replace(/<script\s+type="module"[^>]*>[\s\S]*?<\/script>/gi, '');
-    html = html.replace(/<link\s+rel="modulepreload"[^>]*>/gi, '');
-    html = html.replace(/<link\s+rel="canonical"[^>]*>/gi, '');
-    html = html.replace(/<title>.*?<\/title>/i, '<title>Invocador no encontrado - Chupachotas Tracker</title>');
-    html = html.replace('</head>', '\n    <meta name="robots" content="noindex, follow" />\n  </head>');
-    return res.status(404).send(html);
+    res.set('X-Robots-Tag', 'noindex, follow');
+    return res.status(404).send(renderBot404Html(cleanRegion, cleanGameName, cleanTagLine));
   }
 
   try {
-    // 1. Try local SQLite first (summoners table or summoner_directory + player_ranks) — 0 Riot API calls!
-    let summoner = await getLocalSummonerFallback(cleanRegion, cleanGameName, cleanTagLine);
-
-    // 2. Only if completely unknown locally, query /api/summoner
-    if (!summoner) {
-      const summonerRes = await axios.get(`http://localhost:${PORT}/api/summoner/${cleanRegion}/${encodeURIComponent(cleanGameName)}/${encodeURIComponent(cleanTagLine)}`);
-      summoner = summonerRes.data;
-    }
+    // Resolve ONLY from local SQLite — never call /api/summoner or Riot API, never write to DB
+    const summoner = await getLocalSummonerFallback(cleanRegion, cleanGameName, cleanTagLine);
 
     if (!summoner) {
-      throw new Error('Summoner not found');
+      res.set('X-Robots-Tag', 'noindex, follow');
+      return res.status(404).send(renderBot404Html(cleanRegion, cleanGameName, cleanTagLine));
     }
 
-    const officialName = (summoner.gameName || cleanGameName).trim();
-    const officialTag = (summoner.tagLine || cleanTagLine).trim();
-    const level = summoner.summonerLevel || 30;
+    const officialName = String(summoner.gameName || cleanGameName).trim();
+    const officialTag = String(summoner.tagLine || cleanTagLine).trim();
+    const canonical = buildCanonicalUrl(cleanRegion, officialName, officialTag);
+
+    // If the requested URL differs from canonical only in uppercase/lowercase, respond 301 to canonical
+    if (
+      (rawRegion !== cleanRegion || cleanGameName !== officialName || cleanTagLine !== officialTag) &&
+      rawRegion.toLowerCase() === cleanRegion &&
+      cleanGameName.toLowerCase() === officialName.toLowerCase() &&
+      cleanTagLine.toLowerCase() === officialTag.toLowerCase()
+    ) {
+      return res.redirect(301, canonical);
+    }
+
+    const isIndexable = isAllowlisted(cleanRegion, officialName, officialTag);
+    if (!isIndexable) {
+      res.set('X-Robots-Tag', 'noindex, follow');
+    }
+
+    // Honest data only: omit any field not backed by real data
+    const hasLevel = Boolean(
+      summoner._fromSummoners &&
+      Number.isFinite(Number(summoner.summonerLevel)) &&
+      Number(summoner.summonerLevel) > 0
+    );
+    const level = hasLevel ? Number(summoner.summonerLevel) : null;
+
     const solo = summoner.ranks?.solo;
+    let rankText = null;
+    if (solo && solo.tier && String(solo.tier).toUpperCase() !== 'UNRANKED') {
+      const tierRank = [solo.tier, solo.rank].filter(Boolean).join(' ');
+      const hasLp = Number.isFinite(solo.leaguePoints);
+      const hasWl = Number.isFinite(solo.wins) && Number.isFinite(solo.losses) && (solo.wins + solo.losses) > 0;
+      const details = [];
+      if (hasLp) details.push(`${solo.leaguePoints} LP`);
+      if (hasWl) {
+        const wr = Number.isFinite(solo.winRate)
+          ? solo.winRate
+          : Math.round((solo.wins / (solo.wins + solo.losses)) * 100);
+        details.push(`${solo.wins}W/${solo.losses}L - ${wr}% WR`);
+      }
+      rankText = details.length > 0 ? `${tierRank} (${details.join(', ')})` : tierRank;
+    }
+
     const flex = summoner.ranks?.flex;
-    const rankText = solo
-      ? `${solo.tier} ${solo.rank} (${solo.leaguePoints || 0} LP, ${solo.wins || 0}W/${solo.losses || 0}L - ${solo.winRate || 50}% WR)`
-      : 'Unranked / Clasificatorias en curso';
-    const flexText = flex
-      ? `${flex.tier} ${flex.rank} (${flex.leaguePoints || 0} LP)`
-      : 'Unranked';
+    let flexText = null;
+    if (flex && flex.tier && String(flex.tier).toUpperCase() !== 'UNRANKED') {
+      const tierRank = [flex.tier, flex.rank].filter(Boolean).join(' ');
+      const hasLp = Number.isFinite(flex.leaguePoints);
+      flexText = hasLp ? `${tierRank} (${flex.leaguePoints} LP)` : tierRank;
+    }
+
+    const hasRealIcon = Boolean(
+      summoner._fromSummoners &&
+      Number.isFinite(Number(summoner.profileIconId)) &&
+      Number(summoner.profileIconId) > 0
+    );
+    let avatarUrl = null;
+    if (hasRealIcon) {
+      const ddVersion = await getDdragonVersion();
+      avatarUrl = `https://ddragon.leagueoflegends.com/cdn/${encodeURIComponent(ddVersion)}/img/profileicon/${Number(summoner.profileIconId)}.png`;
+    }
+    const metaImageUrl = avatarUrl || 'https://tracker.chupachotas.es/favicon.svg';
 
     const title = `${officialName}#${officialTag} (${cleanRegion.toUpperCase()}) - LoL Stats, MMR & Historial - Chupachotas Tracker`;
-    const desc = `Consulta las estadísticas de ${officialName}#${officialTag} en League of Legends (${cleanRegion.toUpperCase()}, Nivel ${level}, Rango SoloQ: ${rankText}). Match history, KDA, winrate, campeones y MMR en tiempo real.`;
-    const avatarUrl = `https://ddragon.leagueoflegends.com/cdn/14.20.1/img/profileicon/${summoner.profileIconId || 29}.png`;
-    const canonical = `https://tracker.chupachotas.es/${cleanRegion}/${encodeURIComponent(officialName)}-${encodeURIComponent(officialTag)}`;
+    const descParts = [cleanRegion.toUpperCase()];
+    if (level !== null) descParts.push(`Nivel ${level}`);
+    if (rankText) descParts.push(`Rango SoloQ: ${rankText}`);
+    const desc = `Consulta las estadísticas de ${officialName}#${officialTag} en League of Legends (${descParts.join(', ')}). Match history, KDA, winrate, campeones e historial de partidas en Chupachotas Tracker.`;
 
-    // Query recent matches for this summoner to build rich HTML content
+    // Query recent matches for this summoner
     let matchRows = [];
     if (summoner.puuid) {
-      try {
-        matchRows = await db.all(
-          `SELECT match_id, queue_id, champion_name, role, win, kills, deaths, assists, cs, game_creation, game_duration
-           FROM player_season_matches
-           WHERE puuid = ?
-           ORDER BY game_creation DESC
-           LIMIT 8`,
-          [summoner.puuid]
-        );
-      } catch (e) {}
+      matchRows = await db.all(
+        `SELECT match_id, queue_id, champion_name, role, win, kills, deaths, assists, cs, game_creation, game_duration
+         FROM player_season_matches
+         WHERE puuid = ?
+         ORDER BY game_creation DESC
+         LIMIT 8`,
+        [summoner.puuid]
+      );
     }
 
     let matchHistoryHtml = '';
@@ -1730,15 +1800,30 @@ app.get('/api/bot-seo/:region/:gameName/:tagLine', async (req, res) => {
         const queueName = BOT_QUEUE_NAMES[m.queue_id] || 'Partida';
         const outcomeText = m.win === 1 ? 'Victoria' : 'Derrota';
         const outcomeColor = m.win === 1 ? '#4ade80' : '#f87171';
-        const kda = m.deaths === 0 ? (m.kills + m.assists).toFixed(1) : ((m.kills + m.assists) / m.deaths).toFixed(1);
+        const kills = Number(m.kills || 0);
+        const deaths = Number(m.deaths || 0);
+        const assists = Number(m.assists || 0);
+        const kda = deaths === 0 ? (kills + assists).toFixed(1) : ((kills + assists) / deaths).toFixed(1);
         const dateStr = m.game_creation ? new Date(m.game_creation).toISOString().split('T')[0] : '';
-        const durMin = m.game_duration ? Math.round(m.game_duration / 60) : 20;
+
+        const rawRole = String(m.role || '').trim();
+        const validRole = (rawRole && rawRole.toUpperCase() !== 'INVALID' && rawRole.toUpperCase() !== 'NONE') ? rawRole : '';
+        const roleHtml = validRole ? ` <small style="color:#94a3b8;">(${esc(validRole)})</small>` : '';
+
+        const csParts = [];
+        if (m.cs !== null && m.cs !== undefined) {
+          csParts.push(`${esc(m.cs)} CS`);
+        }
+        if (m.game_duration && Number(m.game_duration) > 0) {
+          csParts.push(`<small style="color:#94a3b8;">(${esc(Math.round(Number(m.game_duration) / 60))} min)</small>`);
+        }
+
         return `<tr>
-          <td style="padding:10px 12px;border-bottom:1px solid #334155;"><strong>${queueName}</strong><br /><small style="color:#94a3b8;">${dateStr}</small></td>
-          <td style="padding:10px 12px;border-bottom:1px solid #334155;">${m.champion_name} <small style="color:#94a3b8;">(${m.role || 'ROLE'})</small></td>
+          <td style="padding:10px 12px;border-bottom:1px solid #334155;"><strong>${esc(queueName)}</strong>${dateStr ? `<br /><small style="color:#94a3b8;">${esc(dateStr)}</small>` : ''}</td>
+          <td style="padding:10px 12px;border-bottom:1px solid #334155;">${esc(m.champion_name)}${roleHtml}</td>
           <td style="padding:10px 12px;border-bottom:1px solid #334155;color:${outcomeColor};font-weight:bold;">${outcomeText}</td>
-          <td style="padding:10px 12px;border-bottom:1px solid #334155;">${m.kills}/${m.deaths}/${m.assists} <small style="color:#94a3b8;">(${kda} KDA)</small></td>
-          <td style="padding:10px 12px;border-bottom:1px solid #334155;">${m.cs} CS <small style="color:#94a3b8;">(${durMin} min)</small></td>
+          <td style="padding:10px 12px;border-bottom:1px solid #334155;">${esc(kills)}/${esc(deaths)}/${esc(assists)} <small style="color:#94a3b8;">(${esc(kda)} KDA)</small></td>
+          <td style="padding:10px 12px;border-bottom:1px solid #334155;">${csParts.join(' ')}</td>
         </tr>`;
       }).join('');
 
@@ -1765,136 +1850,122 @@ app.get('/api/bot-seo/:region/:gameName/:tagLine', async (req, res) => {
       `;
     }
 
-    const lastMatchHtml = summoner.lastMatchSummary
-      ? `<li><strong>Última partida registrada:</strong> ${summoner.lastMatchSummary.championName} (${summoner.lastMatchSummary.kda} - ${summoner.lastMatchSummary.win ? 'Victoria' : 'Derrota'})</li>`
+    const subtitleParts = [];
+    if (level !== null) subtitleParts.push(`Nivel ${esc(level)}`);
+    if (rankText) subtitleParts.push(`SoloQ: <strong style="color:#38bdf8;">${esc(rankText)}</strong>`);
+    const subtitleHtml = subtitleParts.length > 0
+      ? `<p style="margin:0;color:#94a3b8;">${subtitleParts.join(' &bull; ')}</p>`
       : '';
+
+    const imgHtml = avatarUrl
+      ? `<img src="${esc(avatarUrl)}" alt="${esc(officialName)}" width="80" height="80" style="border-radius:16px;border:2px solid #00d2ff;" />`
+      : '';
+
+    const summaryItems = [
+      `<li><strong>Invocador (Riot ID):</strong> ${esc(officialName)}#${esc(officialTag)}</li>`,
+      `<li><strong>Región:</strong> ${esc(cleanRegion.toUpperCase())}</li>`
+    ];
+    if (level !== null) {
+      summaryItems.push(`<li><strong>Nivel de Invocador:</strong> ${esc(level)}</li>`);
+    }
+    if (rankText) {
+      summaryItems.push(`<li><strong>Clasificatoria Solo/Dúo:</strong> ${esc(rankText)}</li>`);
+    }
+    if (flexText) {
+      summaryItems.push(`<li><strong>Clasificatoria Flexible:</strong> ${esc(flexText)}</li>`);
+    }
+    if (summoner.lastMatchSummary && summoner.lastMatchSummary.championName) {
+      const lms = summoner.lastMatchSummary;
+      const lmsParts = [];
+      if (lms.kda) lmsParts.push(esc(lms.kda));
+      if (typeof lms.win === 'boolean') lmsParts.push(lms.win ? 'Victoria' : 'Derrota');
+      const lmsDetails = lmsParts.length > 0 ? ` (${lmsParts.join(' - ')})` : '';
+      summaryItems.push(`<li><strong>Última partida registrada:</strong> ${esc(lms.championName)}${lmsDetails}</li>`);
+    }
+
+    let navHtml = '';
+    if (isIndexable) {
+      const currentKey = `${cleanRegion}:${officialName.toLowerCase()}:${officialTag.toLowerCase()}`;
+      const resolvedAllowlist = await getResolvedAllowlistEntries(db);
+      const otherLinks = resolvedAllowlist
+        .filter(item => item.key !== currentKey)
+        .map(item => {
+          const href = buildCanonicalUrl(item.region, item.gameName, item.tagLine);
+          return `<li><a href="${esc(href)}" style="color:#38bdf8;text-decoration:none;">${esc(item.gameName)}#${esc(item.tagLine)}</a></li>`;
+        })
+        .join('');
+      navHtml = `
+        <nav aria-label="Perfiles destacados" style="margin-top:2rem;padding-top:1.5rem;border-top:1px solid #334155;">
+          <p style="margin:0 0 0.75rem 0;"><a href="/" style="color:#00d2ff;text-decoration:none;font-weight:bold;">Inicio</a></p>
+          ${otherLinks ? `<ul style="display:flex;flex-wrap:wrap;gap:0.75rem 1.25rem;list-style:none;padding:0;margin:0;">${otherLinks}</ul>` : ''}
+        </nav>`;
+    }
 
     const ssrBody = `<div id="root">
       <main style="max-width:960px;margin:2rem auto;padding:1.5rem;color:#e2e8f0;font-family:sans-serif;">
         <header style="display:flex;align-items:center;gap:1.5rem;margin-bottom:2rem;padding-bottom:1.5rem;border-bottom:1px solid #334155;">
-          <img src="${avatarUrl}" alt="${officialName}" width="80" height="80" style="border-radius:16px;border:2px solid #00d2ff;" />
+          ${imgHtml}
           <div>
-            <h1 style="margin:0 0 0.5rem 0;font-size:2rem;color:#f8fafc;">${officialName}#${officialTag} <span style="font-size:1rem;color:#94a3b8;">(${cleanRegion.toUpperCase()})</span></h1>
-            <p style="margin:0;color:#94a3b8;">Nivel ${level} &bull; SoloQ: <strong style="color:#38bdf8;">${rankText}</strong></p>
+            <h1 style="margin:0 0 0.5rem 0;font-size:2rem;color:#f8fafc;">${esc(officialName)}#${esc(officialTag)} <span style="font-size:1rem;color:#94a3b8;">(${esc(cleanRegion.toUpperCase())})</span></h1>
+            ${subtitleHtml}
           </div>
         </header>
 
         <section style="background:#1e293b;padding:1.25rem;border-radius:8px;margin-bottom:2rem;">
           <h2 style="font-size:1.3rem;margin-top:0;color:#f8fafc;">Resumen de Clasificatorias y Estadísticas</h2>
           <ul style="line-height:1.8;padding-left:1.2rem;margin-bottom:0;">
-            <li><strong>Invocador (Riot ID):</strong> ${officialName}#${officialTag}</li>
-            <li><strong>Región:</strong> ${cleanRegion.toUpperCase()}</li>
-            <li><strong>Nivel de Invocador:</strong> ${level}</li>
-            <li><strong>Clasificatoria Solo/Dúo:</strong> ${rankText}</li>
-            <li><strong>Clasificatoria Flexible:</strong> ${flexText}</li>
-            ${lastMatchHtml}
+            ${summaryItems.join('\n            ')}
           </ul>
         </section>
 
         ${matchHistoryHtml}
 
         <section style="margin-top:2rem;color:#94a3b8;font-size:0.9rem;border-top:1px solid #334155;padding-top:1.5rem;">
-          <p>Análisis en tiempo real de League of Legends para ${officialName}#${officialTag} en el servidor ${cleanRegion.toUpperCase()}. Seguimiento de MMR, KDA, winrate, campeones principales e historial de partidas en Chupachotas Tracker.</p>
+          <p>Estadísticas de League of Legends para ${esc(officialName)}#${esc(officialTag)} en el servidor ${esc(cleanRegion.toUpperCase())}. Seguimiento de MMR, KDA, winrate, campeones principales e historial de partidas en Chupachotas Tracker.</p>
         </section>
+        ${navHtml}
       </main>
     </div>`;
 
+    const mainEntity = {
+      "@type": "Person",
+      "name": `${officialName}#${officialTag}`,
+      "description": desc
+    };
+    if (avatarUrl) {
+      mainEntity.image = avatarUrl;
+    }
     const structuredData = {
       "@context": "https://schema.org",
       "@type": "ProfilePage",
-      "mainEntity": {
-        "@type": "Person",
-        "name": `${officialName}#${officialTag}`,
-        "identifier": summoner.puuid || '',
-        "description": desc,
-        "image": avatarUrl
-      }
+      "mainEntity": mainEntity
     };
-    const jsonLdScript = `\n    <script type="application/ld+json">\n${JSON.stringify(structuredData, null, 2)}\n    </script>\n`;
+    const jsonLdScript = `    <script type="application/ld+json">\n${serializeJsonLd(structuredData)}\n    </script>\n  </head>`;
 
-    let html = getTemplateHtml();
-
-    // Critical: Strip ALL client JS script bundles and modulepreloads so Googlebot's Chromium WRS does NOT wipe out SSR HTML!
-    html = html.replace(/<script\s+type="module"[^>]*>[\s\S]*?<\/script>/gi, '');
-    html = html.replace(/<link\s+rel="modulepreload"[^>]*>/gi, '');
-    html = html.replace(/<link\s+rel="canonical"[^>]*>/gi, '');
-
-    html = html.replace(/<title>.*?<\/title>/i, `<title>${title}</title>`);
-    html = html.replace(/<meta name="description" content="[^"]*">/i, `<meta name="description" content="${desc}">`);
-    html = html.replace(/<meta property="og:title" content="[^"]*">/i, `<meta property="og:title" content="${title}">`);
-    html = html.replace(/<meta property="og:description" content="[^"]*">/i, `<meta property="og:description" content="${desc}">`);
-
-    // Determine whether this is a rich, high-quality profile worthy of Google indexing
-    // Profiles that are unranked, never searched, and have < 3 matches are ghost participants.
-    // They get <meta name="robots" content="noindex, follow" /> so Google never flags them as Thin Content ("Crawled - currently not indexed").
-    let isSearched = false;
-    if (summoner.puuid) {
-      const searchedRow = await db.get('SELECT 1 FROM summoners WHERE puuid = ?', [summoner.puuid]).catch(() => null);
-      if (searchedRow) isSearched = true;
-    }
-    const isRanked = solo && solo.tier && solo.tier !== 'UNRANKED';
-    const hasMultipleMatches = matchRows && matchRows.length >= 3;
-    const isIndexable = isSearched || isRanked || hasMultipleMatches;
-
-    const robotsTag = isIndexable
-      ? '<meta name="robots" content="index, follow" />'
-      : '<meta name="robots" content="noindex, follow" />';
-
-    const injectedTags = `
-    ${robotsTag}
-    <meta property="og:image" content="${avatarUrl}">
-    <meta name="twitter:image" content="${avatarUrl}">
-    <link rel="canonical" href="${canonical}" />
-    ${jsonLdScript}
-  </head>`;
-    html = html.replace('</head>', injectedTags);
-    html = html.replace('<div id="root"></div>', ssrBody);
+    let html = stripClientScripts(getTemplateHtml());
+    html = setTitle(html, title);
+    html = setMeta(html, 'name', 'description', desc);
+    html = setMeta(html, 'property', 'og:title', title);
+    html = setMeta(html, 'property', 'og:description', desc);
+    html = setMeta(html, 'property', 'og:image', metaImageUrl);
+    html = setMeta(html, 'name', 'twitter:image', metaImageUrl);
+    html = setMeta(html, 'name', 'robots', isIndexable ? 'index, follow' : 'noindex, follow');
+    html = setCanonical(html, canonical);
+    html = html.replace(/<\/head>/i, () => jsonLdScript);
+    html = html.replace('<div id="root"></div>', () => ssrBody);
 
     res.send(html);
   } catch (error) {
-    const status = error.response ? error.response.status : 500;
-    try {
-      let html = getTemplateHtml();
-
-      // Critical: Strip scripts for bot error responses as well
-      html = html.replace(/<script\s+type="module"[^>]*>[\s\S]*?<\/script>/gi, '');
-      html = html.replace(/<link\s+rel="modulepreload"[^>]*>/gi, '');
-      html = html.replace(/<link\s+rel="canonical"[^>]*>/gi, '');
-
-      // If Riot API is rate-limited (429) or temporary error (5xx), return 503 with Retry-After so Googlebot retries later instead of marking Soft 404 / 404
-      if (status === 429 || status >= 500) {
-        res.set('Retry-After', '120');
-        return res.status(503).send(html);
-      }
-      const notFoundTitle = 'Invocador no encontrado - Chupachotas Tracker';
-      html = html.replace(/<title>.*?<\/title>/i, '<title>' + notFoundTitle + '</title>');
-      const noindexTags = '\n    <meta name="robots" content="noindex, follow" />\n  </head>';
-      html = html.replace('</head>', noindexTags);
-
-      const notFoundBody = `<div id="root">
-        <main style="max-width:800px;margin:3rem auto;padding:2rem;color:#e2e8f0;font-family:sans-serif;text-align:center;">
-          <h1 style="font-size:2rem;margin-bottom:1rem;color:#f87171;">410 - Invocador no encontrado o eliminado</h1>
-          <p style="font-size:1.1rem;line-height:1.6;color:#94a3b8;">
-            El invocador <strong>${cleanGameName}#${cleanTagLine}</strong> no existe o ya no tiene partidas registradas en el servidor <strong>${cleanRegion.toUpperCase()}</strong>.
-          </p>
-          <p style="margin-top:2rem;">
-            <a href="https://tracker.chupachotas.es" style="color:#00d2ff;text-decoration:none;">&larr; Volver a Chupachotas Tracker</a>
-          </p>
-        </main>
-      </div>`;
-      html = html.replace('<div id="root"></div>', notFoundBody);
-
-      // Return HTTP 410 Gone for dead/non-existent profiles so Googlebot purges them permanently from index and crawl queue
-      res.status(410).send(html);
-    } catch (e) {
-      res.status(status === 404 ? 410 : 503).send('Unavailable');
-    }
+    console.error('Error in /api/bot-seo:', error.message);
+    res.set('Retry-After', '120');
+    res.status(503).send('Service Unavailable');
   }
 });
 
 if (require.main === module) {
   if (process.argv.includes('--dry-run')) {
     (async () => {
+      // Allow SQLite connections (database.sqlite + challengeDb) a brief moment to initialize
       await new Promise(r => setTimeout(r, 400));
       const res = await pruneDatabaseCache(true, { dryRun: true });
       if (!res || res.aborted) {
