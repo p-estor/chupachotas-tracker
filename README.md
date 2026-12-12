@@ -10,10 +10,10 @@ Desplegado en producción en: [tracker.chupachotas.es](https://tracker.chupachot
 
 El proyecto está diseñado bajo una arquitectura desacoplada en dos capas principales:
 
-*   **Frontend:** React (Single Page Application) estructurado con Vite, utilizando TypeScript y **CSS nativo puro (Vanilla CSS)** con una estética premium oscura basada en micro-animaciones y efectos visuales de cristal (glassmorphism).
-*   **Backend:** Node.js y Express encargado de procesar la lógica de negocio, enrutamiento de APIs y consumo del cliente HTTP para la API oficial de Riot Games (utilizando Axios).
-*   **Base de Datos (Caché local):** SQLite (gestionado con `sqlite3` y el wrapper `sqlite` de Node.js) para el almacenamiento inmutable de datos históricos.
-*   **DevOps & Sistemas:** Servidor VPS Linux, Nginx configurado como proxy inverso, seguridad SSL (Certbot) y gestión persistente de procesos 24/7 mediante **PM2**.
+*   **Frontend:** React 19 (Single Page Application) estructurado con Vite 8, utilizando **JavaScript puro (JSX)** y **CSS nativo puro (Vanilla CSS)** con una estética premium oscura basada en micro-animaciones y efectos visuales de cristal (`--blur-glass`).
+*   **Backend:** Node.js y Express encargado de procesar la lógica de negocio, enrutamiento de APIs y consumo concurrente de la API oficial de Riot Games (utilizando Axios con Production Key).
+*   **Base de Datos (Caché local):** SQLite (gestionado con `sqlite3` y el wrapper `sqlite` de Node.js) para almacenamiento inmutable de datos históricos y tablas optimizadas de la temporada.
+*   **DevOps & Sistemas:** Servidor VPS Linux, Nginx configurado como proxy inverso, seguridad SSL (Certbot) y gestión persistente de procesos 24/7 mediante **PM2** (`rift-tracker-backend`).
 
 ---
 
@@ -62,17 +62,16 @@ npm install
 ```
 Crea un archivo `.env` en la raíz de la carpeta `/backend` con los siguientes campos:
 ```env
-PORT=3001
-RIOT_API_KEY="tu_riot_api_key_oficial"
-DB_PATH="./database.sqlite"
-# Enlace a la base de datos de soloq si se integra localmente
-SOLOQ_DB_PATH="../soloq_challenge/dev.db" 
+PORT=5000
+RIOT_API_KEY="RGAPI-tu-clave-aqui"
+# Enlace a la base de datos de soloq-challenge (modo solo lectura)
+CHALLENGE_DB_PATH="../../chupachotas-soloq/dev.db"
 ```
 Inicia el backend en desarrollo:
 ```bash
 npm run dev
 ```
-El servidor de API local se levantará en `http://localhost:3001`.
+El servidor de API local se levantará en `http://localhost:5000`.
 
 ### 3. Configurar el Frontend
 En una nueva terminal, accede a `/frontend`, instala las dependencias e inicia el servidor de desarrollo de Vite:
@@ -87,24 +86,21 @@ Abre `http://localhost:5173` en tu navegador para ver la aplicación web local d
 
 ## 🚀 Despliegue en Producción (VPS)
 
-En el servidor de producción Linux, el backend se mantiene activo de forma ininterrumpida mediante el gestor de procesos **PM2** y servido a través de **Nginx**:
+En el servidor de producción Linux, el backend se mantiene activo mediante el gestor de procesos **PM2** y servido a través de **Nginx**:
 
 ```bash
-# Iniciar backend asíncrono
-pm2 start dist/index.js --name "chupachotas-tracker-backend"
+# Iniciar / reiniciar backend en producción
+pm2 restart rift-tracker-backend --update-env
 
-# Configuración básica del bloque de servidor en Nginx (/etc/nginx/sites-available/default)
-server {
-    server_name tracker.chupachotas.es;
-
-    location / {
-        proxy_pass http://localhost:3001; # Puerto del backend de la app
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection 'upgrade';
-        proxy_set_header Host $host;
-        proxy_cache_bypass $http_upgrade;
-    }
-}
+# Estructura Nginx (/etc/nginx/sites-available/default)
+# - Frontend servido como SPA estática en /var/www/tracker
+# - Backend proxy inverso en /api/ hacia http://localhost:5000
 ```
 y securizado bajo HTTPS mediante **Certbot (Let's Encrypt)**.
+
+---
+
+## 📚 Documentación Técnica Adicional
+- [Arquitectura Técnica Completa](docs/technical_architecture.md): Modelos de datos, concurrencia, scraper SSR de OP.GG y renderizado progresivo.
+- [Registro de Problemas y Soluciones (Troubleshooting Log)](docs/troubleshooting_log.md): Historial de incidencias, optimizaciones y resoluciones en producción.
+- [Registro de SEO y Crawling](docs/seo_troubleshooting.md): Indexación de Googlebot, sitemaps y SSR dinámico.
