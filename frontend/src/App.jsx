@@ -2762,7 +2762,7 @@ export default function App() {
       const displayRecent = filteredRecent.length > 0 ? filteredRecent : (multiSearchQueue === 'all' ? recentList : seasonList.slice(0, 10));
 
       // Primary rank matches the selected queue tab, or falls back when 'all' is active
-      let primaryRank = null;
+      let primaryRank;
       if (multiSearchQueue === 'solo') {
         primaryRank = sum.ranks?.solo || null;
       } else if (multiSearchQueue === 'ranked_5s') {
