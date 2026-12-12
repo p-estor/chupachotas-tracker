@@ -671,7 +671,9 @@ app.get('/api/summoner/:region/:gameName/:tagLine', async (req, res) => {
     const status = error.response ? error.response.status : 500;
     if (status === 404) {
       // Remove renamed/deleted account from directory so it stops appearing in Sitemap
-      db.run('DELETE FROM summoner_directory WHERE riot_id = ?', [cacheKey]).catch(() => {});
+      db.run('DELETE FROM summoner_directory WHERE riot_id = ?', [cacheKey]).catch((err) => {
+        console.error(`[Directory Cleanup] Delete failed (${err.code || 'ERR'}):`, err.message);
+      });
     } else {
       // On 429 Rate Limit or 5xx, serve stale local data if we have any instead of failing with Soft 404
       const fallback = await getLocalSummonerFallback(region, gameName, tagLine).catch(() => null);
@@ -1476,7 +1478,9 @@ app.get('/api/season-champions/:region/:puuid', async (req, res) => {
       await db.run(
         'INSERT OR REPLACE INTO player_season_champions (puuid, champions_json, cached_at) VALUES (?, ?, ?)',
         [puuid, JSON.stringify(payload), Date.now()]
-      ).catch(() => {});
+      ).catch((err) => {
+        console.error(`[Season Champions] Insert failed (${err.code || 'ERR'}):`, err.message);
+      });
     }
 
     res.json(payload);
