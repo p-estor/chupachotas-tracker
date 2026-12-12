@@ -160,3 +160,14 @@ Resumen operativo autocontenido para mantenimiento y diagnóstico futuro sin dep
   2. Sección **2 (Disco):** `/` por debajo del `80 %` y `/var/log` estable.
   3. Sección **3 y 4 (PM2 y Logs):** todos los procesos `online`, `SQLITE_BUSY=0`, `Insert failed=0` y sin nuevos `Aborted (fail-closed)` (si el log histórico contiene alguno previo ya revisado, vigilar que no suba el contador).
   4. Sección **6 (Alertas):** `/var/log/tracker-alerts.log` en `0 bytes` (o solo salidas esperadas) y `3` líneas activas en `crontab`.
+
+## 14. Estado tras el despliegue
+- **Commit desplegado en producción (`main`):** `fc5d336`
+- **Fecha de verificación:** 12 de diciembre de 2026 (`16:36 UTC`)
+- **Resultado de la verificación:**
+  - `deploy/deploy.sh` aplicó el fast-forward limpio en `/root/rift-tracker` con backup previo en `/root/` y `git status -s` vacío.
+  - SQLite en modo `WAL` (`database.sqlite` 459M, `-wal` 387K, `-shm` 32K) y disco al 79 % (`1,9 GB` libres).
+  - Todos los procesos de PM2 `online` (`rift-tracker-backend` reiniciado con `0` `SQLITE_BUSY` y `0` `Insert failed`).
+  - Rutas en vivo respondiendo HTTP `200` (raíz, tabla de clasificación del challenge y búsqueda de invocador de prueba).
+  - Límite de Nginx para huella automatizada verificado con ráfaga de 10 peticiones (`6` respuestas `200` + `4` respuestas `429`) y petición con navegador normal en `200`.
+- **Nota sobre avisos de `tracker-health.sh`:** los veredictos de la sección de logs (`SQLITE_BUSY`, `Insert failed`, `Aborted (fail-closed)` y aperturas del circuit breaker) ahora son **relativos a la ejecución anterior**, comparando contra `/var/tmp/tracker-health.last` (`chmod 600`) y marcando `AVISO` únicamente cuando alguno de esos contadores sube respecto al chequeo previo.
