@@ -65,6 +65,38 @@ db.serialize(() => {
       cached_at INTEGER
     )
   `);
+
+  // 5. Compact per-player per-match season statistics (Season 2026+)
+  db.run(`
+    CREATE TABLE IF NOT EXISTS player_season_matches (
+      puuid TEXT,
+      match_id TEXT,
+      queue_id INTEGER,
+      game_creation INTEGER,
+      game_duration INTEGER,
+      champion_name TEXT,
+      role TEXT,
+      win INTEGER,
+      kills INTEGER,
+      deaths INTEGER,
+      assists INTEGER,
+      cs INTEGER,
+      PRIMARY KEY (puuid, match_id)
+    )
+  `);
+
+  db.run(`
+    CREATE INDEX IF NOT EXISTS idx_psm_puuid ON player_season_matches (puuid, game_creation DESC)
+  `);
+
+  // 6. Full-season champion aggregates cache (includes pre-retention split games from OP.GG SSR)
+  db.run(`
+    CREATE TABLE IF NOT EXISTS player_season_champions (
+      puuid TEXT PRIMARY KEY,
+      champions_json TEXT,
+      cached_at INTEGER
+    )
+  `);
 });
 
 // Helper functions wrapped in Promises

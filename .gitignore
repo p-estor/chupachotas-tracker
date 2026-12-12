@@ -1,17 +1,47 @@
+# Dependencies & builds
 node_modules/
 dist/
-.env
-backend/.env
+
+# Environment variables & secrets
+.env*
+!.env.example
+backend/.env*
+!backend/.env.example
+
+# SQLite databases & journals
+*.db
+*.sqlite
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
 backend/*.sqlite
 backend/database.sqlite
+
+# Scratch, debug scripts & test files
+scratch/
+test-*
+test_*
+check_*
+check-*
+fix_*
+botseo*
+rewrite_*
+schema.js
+script*
+*.conf
+!deploy/*.conf
+
+# System & logs
 .DS_Store
 .system_generated/
 .vscode/
 .idea/
 *.log
 
-# agent documentation
+# Agent documentation
 agent.md
 AGENTS.md
 memoria.md
-claude.md
+[Cc][Ll][Aa][Uu][Dd][Ee].[Mm][Dd]
+.agents/
