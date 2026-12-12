@@ -914,7 +914,9 @@ async function indexSeasonMatchParticipants(neutralMatchData) {
         p.assists || 0,
         p.cs || 0
       ]
-    ).catch(() => {});
+    ).catch((err) => {
+      console.error(`[Season Match Index] Insert failed (${err.code || 'ERR'}):`, err.message);
+    });
   });
   await Promise.all(promises);
 }
