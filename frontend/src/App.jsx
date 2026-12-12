@@ -175,7 +175,8 @@ const parseMultiSearchInput = (rawText) => {
     if (!seg || !seg.includes('#')) continue;
     const hashIdx = seg.lastIndexOf('#');
     const gameName = seg.slice(0, hashIdx).trim();
-    const tagLine = seg.slice(hashIdx + 1).trim().split(/\s+/)[0];
+    // ponytail: preserve internal spaces in Riot tagLines (e.g. #七草 ナズ)
+    const tagLine = seg.slice(hashIdx + 1).trim();
     if (!gameName || !tagLine) continue;
     const key = `${gameName.toLowerCase()}#${tagLine.toLowerCase()}`;
     if (!seen.has(key)) {
@@ -206,6 +207,7 @@ export default function App() {
   const [championsQueueFilter, setChampionsQueueFilter] = useState('all');
   const [challengePlayers, setChallengePlayers] = useState([]);
   const [statsMatches, setStatsMatches] = useState(null);
+  const [seasonChamps, setSeasonChamps] = useState(null);
   const [loadingStatsMatches, setLoadingStatsMatches] = useState(false);
 
   const getRuneIcon = (id) => runeMap[id] ? `https://ddragon.leagueoflegends.com/cdn/img/${runeMap[id]}` : null;
@@ -224,6 +226,7 @@ export default function App() {
   const [isMultiSearch, setIsMultiSearch] = useState(false);
   const [multiSearchInput, setMultiSearchInput] = useState('');
   const [multiSearchPlayers, setMultiSearchPlayers] = useState([]);
+  const [multiSearchQueue, setMultiSearchQueue] = useState('solo'); // 'solo' | 'ranked_5s' | 'flex' | 'all'
   const [multiLinkCopied, setMultiLinkCopied] = useState(false);
 
   // Fetch champion list from DDragon on mount to resolve championIds to names
@@ -344,19 +347,21 @@ export default function App() {
     fetchAramMatches();
   }, [activeTab, summoner, region]);
 
-  // ponytail: Fetch up to 20 matches (OP.GG standard) instead of 150 to save Riot API quota and SQLite disk space
+  // Fetch full Season 2026 Ranked matches & full-season champion aggregates for Champion Performance & Champions Tab
   useEffect(() => {
     if (!summoner || statsMatches !== null) return;
 
     const fetchStatsMatches = async () => {
       setLoadingStatsMatches(true);
       try {
-        const res = await axios.get(
-          `${BACKEND_URL}/matches/${region}/${summoner.puuid}?count=20&queue=all`
-        );
-        setStatsMatches(res.data);
+        const [res, champRes] = await Promise.all([
+          axios.get(`${BACKEND_URL}/season-stats/${region}/${summoner.puuid}`),
+          axios.get(`${BACKEND_URL}/season-champions/${region}/${summoner.puuid}?gameName=${encodeURIComponent(summoner.gameName)}&tagLine=${encodeURIComponent(summoner.tagLine)}`).catch(() => ({ data: null }))
+        ]);
+        setStatsMatches(Array.isArray(res.data) ? res.data : []);
+        if (champRes.data) setSeasonChamps(champRes.data);
       } catch (err) {
-        console.error('Failed to fetch stats matches', err);
+        console.error('Failed to fetch season stats matches', err);
       } finally {
         setLoadingStatsMatches(false);
       }
@@ -472,7 +477,9 @@ export default function App() {
     }
   }, []);
 
-  const performSearch = async (gameName, tagLine, searchRegion, forceRefresh = false, autoExpandMatchId = null) => {
+  const performSearch = async (rawGameName, rawTagLine, searchRegion, forceRefresh = false, autoExpandMatchId = null) => {
+    const gameName = String(rawGameName || '').replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '').trim();
+    const tagLine = String(rawTagLine || '').replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '').trim();
     setIsMultiSearch(false);
     setLoading(true);
     setError('');
@@ -487,6 +494,7 @@ export default function App() {
       setChampionsSubTab('champions');
     }
     setStatsMatches(null);
+    setSeasonChamps(null);
     setShowSuggestions(false);
 
     try {
@@ -531,7 +539,7 @@ export default function App() {
       }
 
       // Update browser URL to match current search
-      window.history.pushState({}, '', `/${searchRegion}/${gameName.trim()}-${tagLine.trim()}`);
+      window.history.pushState({}, '', `/${searchRegion}/${encodeURIComponent(summonerRes.data.gameName || gameName)}-${encodeURIComponent(summonerRes.data.tagLine || tagLine)}`);
 
       // 3. If on ARAM tab, also refresh ARAM matches
       if (forceRefresh && activeTab === 'aram') {
@@ -588,7 +596,10 @@ export default function App() {
       return;
     }
 
-    const [gameName, tagLine] = search.split('#');
+    const cleanedSearch = search.replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '');
+    const hashIdx = cleanedSearch.lastIndexOf('#');
+    const gameName = cleanedSearch.slice(0, hashIdx);
+    const tagLine = cleanedSearch.slice(hashIdx + 1);
     if (!gameName.trim() || !tagLine.trim()) {
       setError(t('errors.emptyField'));
       return;
@@ -1547,15 +1558,60 @@ export default function App() {
   };
 
   const getChampionStats = () => {
+    // If role filter is 'all' and we have full-season aggregates from OP.GG for the selected queue ('all', 'solo', 'flex'), use them so early-season games purged by Riot are included
+    if (championsRoleFilter === 'all' && seasonChamps) {
+      const extList = championsQueueFilter === 'solo'
+        ? seasonChamps.solo
+        : championsQueueFilter === 'flex'
+          ? seasonChamps.flex
+          : championsQueueFilter === 'all'
+            ? seasonChamps.all
+            : null;
+
+      if (Array.isArray(extList) && extList.length > 0) {
+        const recentByChamp = {};
+        (statsMatches || matches || []).forEach(m => {
+          if (championsQueueFilter === 'solo' && m.queueId !== 420) return;
+          if (championsQueueFilter === 'flex' && m.queueId !== 440) return;
+          const cn = m.playerStats?.championName;
+          if (!cn) return;
+          if (!recentByChamp[cn]) recentByChamp[cn] = [];
+          if (recentByChamp[cn].length < 5) {
+            recentByChamp[cn].push(m.playerStats.win ? 'W' : 'L');
+          }
+        });
+
+        return extList.map(c => ({
+          name: c.name,
+          games: c.games,
+          wins: c.wins,
+          losses: c.losses,
+          wr: c.wr,
+          kda: `${c.avgKills} / ${c.avgDeaths} / ${c.avgAssists}`,
+          kdaRatio: c.kdaRatio,
+          csMin: c.csMin,
+          avgScore: c.avgScore || 60,
+          last5: recentByChamp[c.name] || []
+        }));
+      }
+    }
+
     const champStats = {};
-    const allGames = statsMatches ? [...statsMatches] : (() => {
-      const list = [...(matches || [])];
-      (aramMatches || []).forEach(am => {
-        if (!list.some(g => g.matchId === am.matchId)) {
-          list.push(am);
-        }
-      });
-      return list;
+    const allGames = (() => {
+      const seen = new Set();
+      const merged = [];
+      const addUnique = (arr) => {
+        (arr || []).forEach(g => {
+          if (g && g.matchId && !seen.has(g.matchId)) {
+            seen.add(g.matchId);
+            merged.push(g);
+          }
+        });
+      };
+      addUnique(statsMatches);
+      addUnique(matches);
+      addUnique(aramMatches);
+      return merged;
     })();
 
     allGames.forEach(m => {
@@ -1598,8 +1654,8 @@ export default function App() {
       const deaths = stats.deaths || 0;
       const assists = stats.assists || 0;
       const duration = m.gameDuration || 0;
-      const ratings = getMatchPerformanceData(m);
-      const userRating = ratings[summoner.puuid] || { score: 65 };
+      const ratings = m.participants?.length > 0 ? getMatchPerformanceData(m) : {};
+      const userRating = ratings[summoner.puuid] || { score: getParticipantPerformanceScore(stats, win) };
 
       champStats[champName].games++;
       if (win) champStats[champName].wins++;
@@ -1640,9 +1696,38 @@ export default function App() {
   };
 
   const getSidebarChampionStats = () => {
+    if (seasonChamps) {
+      const extList = queueFilter === 'ranked_solo'
+        ? seasonChamps.solo
+        : queueFilter === 'ranked_flex'
+          ? seasonChamps.flex
+          : queueFilter === 'all'
+            ? seasonChamps.all
+            : null;
+      if (Array.isArray(extList) && extList.length > 0) {
+        return extList.map(c => ({
+          name: c.name,
+          games: c.games,
+          wr: c.wr,
+          kdaRatio: c.kdaRatio,
+          csMin: c.csMin
+        }));
+      }
+    }
+
     const champStats = {};
-    // ponytail: usa statsMatches (150 partidas) si está disponible para evitar depender de la paginación de la vista principal
-    const allGames = statsMatches ? [...statsMatches] : (matches || []);
+    // ponytail: combina statsMatches (toda la season 2026) con matches recientes para cubrir tanto Ranked como ARAM/Normal
+    const allGames = (() => {
+      const seen = new Set();
+      const merged = [];
+      [...(statsMatches || []), ...(matches || [])].forEach(g => {
+        if (g && g.matchId && !seen.has(g.matchId)) {
+          seen.add(g.matchId);
+          merged.push(g);
+        }
+      });
+      return merged;
+    })();
 
     allGames.forEach(m => {
       const stats = m.playerStats;
@@ -1700,11 +1785,16 @@ export default function App() {
 
   const getTeammatesOrOpponentsStats = (type) => {
     const stats = {};
-    const allGames = statsMatches ? [...statsMatches] : (() => {
+    const allGames = (() => {
       const list = [...(matches || [])];
       (aramMatches || []).forEach(am => {
         if (!list.some(g => g.matchId === am.matchId)) {
           list.push(am);
+        }
+      });
+      (statsMatches || []).forEach(sm => {
+        if (sm.participants?.length > 0 && !list.some(g => g.matchId === sm.matchId)) {
+          list.push(sm);
         }
       });
       return list;
@@ -2576,44 +2666,62 @@ export default function App() {
         loading: true,
         error: null,
         summoner: null,
-        matches: []
+        matches: [],
+        seasonMatches: []
       }))
     );
 
-    // ponytail: sequential fetch per summoner so shared premade matches hit SQLite cache on subsequent players and avoid Riot 429 bursts
-    for (let i = 0; i < parsedList.length; i++) {
-      const item = parsedList[i];
-      try {
-        const sumUrl = `${BACKEND_URL}/summoner/${searchRegion}/${encodeURIComponent(item.gameName)}/${encodeURIComponent(item.tagLine)}`;
-        const sumRes = await axios.get(sumUrl);
-        const sumData = sumRes.data;
+    // ponytail: parallel fetch across all 5 summoners supported by Production API Key (500 req/10s)
+    await Promise.all(
+      parsedList.map(async (item, i) => {
+        try {
+          const sumUrl = `${BACKEND_URL}/summoner/${searchRegion}/${encodeURIComponent(item.gameName)}/${encodeURIComponent(item.tagLine)}`;
+          const sumRes = await axios.get(sumUrl);
+          const sumData = sumRes.data;
 
-        const matchRes = await axios.get(
-          `${BACKEND_URL}/matches/${searchRegion}/${sumData.puuid}?count=20&queue=all`
-        );
-        const matchData = Array.isArray(matchRes.data) ? matchRes.data : [];
+          // ponytail: render column immediately once recent 10 matches + OP.GG season champions resolve (~1.5-2s); let season-stats (Ranked 5s / extended role sample) hydrate in background without blocking the UI
+          const [matchRes, champRes] = await Promise.all([
+            axios.get(`${BACKEND_URL}/matches/${searchRegion}/${sumData.puuid}?count=10&queue=all&skipRanks=true`),
+            axios.get(`${BACKEND_URL}/season-champions/${searchRegion}/${sumData.puuid}?gameName=${encodeURIComponent(sumData.gameName)}&tagLine=${encodeURIComponent(sumData.tagLine)}`).catch(() => ({ data: null }))
+          ]);
+          const matchData = Array.isArray(matchRes.data) ? matchRes.data : [];
+          const champData = champRes?.data || null;
 
-        setMultiSearchPlayers(prev =>
-          prev.map((col, idx) =>
-            idx === i
-              ? { ...col, loading: false, summoner: sumData, matches: matchData }
-              : col
-          )
-        );
-      } catch (err) {
-        const status = err.response?.status;
-        const errMsg = status === 404
-          ? (t('multisearch.notFound') || 'Summoner not found')
-          : status === 429
-            ? 'Rate Limit (429)'
-            : (t('errors.connectionError') || 'Error');
-        setMultiSearchPlayers(prev =>
-          prev.map((col, idx) =>
-            idx === i ? { ...col, loading: false, error: errMsg } : col
-          )
-        );
-      }
-    }
+          setMultiSearchPlayers(prev =>
+            prev.map((col, idx) =>
+              idx === i
+                ? { ...col, loading: false, summoner: sumData, matches: matchData, seasonMatches: matchData, seasonChamps: champData }
+                : col
+            )
+          );
+
+          axios.get(`${BACKEND_URL}/season-stats/${searchRegion}/${sumData.puuid}`)
+            .then(seasonRes => {
+              const seasonData = Array.isArray(seasonRes.data) ? seasonRes.data : [];
+              if (seasonData.length > 0) {
+                setMultiSearchPlayers(prev =>
+                  prev.map((col, idx) =>
+                    idx === i ? { ...col, seasonMatches: seasonData } : col
+                  )
+                );
+              }
+            })
+            .catch(() => {});
+        } catch (err) {
+          const status = err.response?.status;
+          const errMsg = status === 404
+            ? (t('multisearch.notFound') || 'Summoner not found')
+            : status === 429
+              ? 'Rate Limit (429)'
+              : (t('errors.connectionError') || 'Error');
+          setMultiSearchPlayers(prev =>
+            prev.map((col, idx) =>
+              idx === i ? { ...col, loading: false, error: errMsg } : col
+            )
+          );
+        }
+      })
+    );
   };
 
   const handleMultiSearchSubmit = (e) => {
@@ -2631,14 +2739,46 @@ export default function App() {
 
   const renderMultiSearchView = () => {
     const computeColumnAnalytics = (col) => {
-      const list = col.matches || [];
+      const recentList = col.matches || [];
+      const allSeasonList = (col.seasonMatches && col.seasonMatches.length > 0) ? col.seasonMatches : recentList;
       const sum = col.summoner;
       if (!sum) return null;
 
-      // Primary rank priority: SoloQ ->Ranked 5s -> Flex
-      const primaryRank = sum.ranks?.solo || sum.ranks?.ranked5s || sum.ranks?.flex || null;
+      // Filter season matches according to active multiSearchQueue ('solo' | 'ranked_5s' | 'flex' | 'all')
+      const seasonList = allSeasonList.filter(m => {
+        if (multiSearchQueue === 'solo') return m.queueId === 420;
+        if (multiSearchQueue === 'ranked_5s') return m.queueId === 710 || m.queueId === 700 || m.queueId === 720;
+        if (multiSearchQueue === 'flex') return m.queueId === 440;
+        return true;
+      });
 
-      // Role distribution from classic matches
+      // Filter recent matches if a specific queue is selected, or fall back to recentList if empty
+      const filteredRecent = recentList.filter(m => {
+        if (multiSearchQueue === 'solo') return m.queueId === 420;
+        if (multiSearchQueue === 'ranked_5s') return m.queueId === 710 || m.queueId === 700 || m.queueId === 720;
+        if (multiSearchQueue === 'flex') return m.queueId === 440;
+        return true;
+      });
+      const displayRecent = filteredRecent.length > 0 ? filteredRecent : (multiSearchQueue === 'all' ? recentList : seasonList.slice(0, 10));
+
+      // Primary rank matches the selected queue tab, or falls back when 'all' is active
+      let primaryRank;
+      if (multiSearchQueue === 'solo') {
+        primaryRank = sum.ranks?.solo || null;
+      } else if (multiSearchQueue === 'ranked_5s') {
+        primaryRank = sum.ranks?.ranked5s || null;
+      } else if (multiSearchQueue === 'flex') {
+        primaryRank = sum.ranks?.flex || null;
+      } else {
+        primaryRank = sum.ranks?.solo || sum.ranks?.ranked5s || sum.ranks?.flex || null;
+      }
+
+      // If selected queue has no League-V4 entry (or to compute W/L when League entry is missing), compute W/L from seasonList
+      const seasonWins = seasonList.filter(m => m.playerStats?.win).length;
+      const seasonLosses = seasonList.length - seasonWins;
+      const seasonWinRate = seasonList.length > 0 ? Math.round((seasonWins / seasonList.length) * 100) : 0;
+
+      // Role distribution & Champion stats from filtered season matches
       const roleMap = {
         TOP: { name: 'TOP', games: 0, wins: 0 },
         JUNGLE: { name: 'JUNGLE', games: 0, wins: 0 },
@@ -2648,10 +2788,10 @@ export default function App() {
       };
       let roleTotal = 0;
 
-      // Champion stats across fetched matches
+      // Champion stats across season matches
       const champMap = {};
 
-      list.forEach(m => {
+      seasonList.forEach(m => {
         const ps = m.playerStats;
         if (!ps) return;
         const r = (ps.role || '').toUpperCase();
@@ -2691,10 +2831,11 @@ export default function App() {
         .sort((a, b) => b.games - a.games)
         .slice(0, 2);
 
-      // Consecutive streak from latest matches
+      // Consecutive streak from filtered matches
       let streakCount = 0;
       let streakWin = null;
-      for (const m of list) {
+      const streakSource = seasonList.length > 0 ? seasonList : recentList;
+      for (const m of streakSource) {
         if (!m.playerStats) continue;
         if (streakWin === null) {
           streakWin = !!m.playerStats.win;
@@ -2706,18 +2847,40 @@ export default function App() {
         }
       }
 
-      const topChamps = Object.values(champMap)
-        .map(c => {
-          const kdaVal = c.deaths === 0
-            ? (c.kills + c.assists).toFixed(2)
-            : ((c.kills + c.assists) / c.deaths).toFixed(2);
-          const wr = Math.round((c.wins / c.games) * 100);
-          return { ...c, kdaVal, wr };
-        })
-        .sort((a, b) => b.games - a.games)
-        .slice(0, 10);
+      const opggPool = multiSearchQueue === 'solo'
+        ? col.seasonChamps?.solo
+        : multiSearchQueue === 'flex'
+          ? col.seasonChamps?.flex
+          : multiSearchQueue === 'all'
+            ? col.seasonChamps?.all
+            : null;
+      const opggTotal = Array.isArray(opggPool) ? opggPool.reduce((acc, c) => acc + (c.games || 0), 0) : 0;
 
-      return { primaryRank, topRoles, streakCount, streakWin, topChamps };
+      const topChamps = (Array.isArray(opggPool) && opggTotal >= seasonList.length && opggPool.length > 0)
+        ? opggPool.slice(0, 10)
+        : Object.values(champMap)
+            .map(c => {
+              const kdaVal = c.deaths === 0
+                ? (c.kills + c.assists).toFixed(2)
+                : ((c.kills + c.assists) / c.deaths).toFixed(2);
+              const wr = Math.round((c.wins / c.games) * 100);
+              return { ...c, kdaVal, wr };
+            })
+            .sort((a, b) => b.games - a.games)
+            .slice(0, 10);
+
+      return {
+        primaryRank,
+        topRoles,
+        streakCount,
+        streakWin,
+        topChamps,
+        displayRecent: displayRecent.slice(0, 10),
+        seasonGamesCount: seasonList.length,
+        seasonWins,
+        seasonLosses,
+        seasonWinRate
+      };
     };
 
     return (
@@ -2769,6 +2932,27 @@ export default function App() {
           </form>
         </div>
 
+        {/* Queue Mode Switcher (SoloQ / Ranked 5s / Flex / All) */}
+        {multiSearchPlayers.length > 0 && (
+          <div className="dpm-champions-queues-row" style={{ justifyContent: 'center', marginBottom: '0.85rem', background: 'var(--bg-secondary)', padding: '0.35rem 0.6rem', borderRadius: '8px', border: '1px solid var(--border-normal)', width: 'fit-content', margin: '0 auto 0.85rem auto' }}>
+            {[
+              { id: 'solo', label: 'Ranked Solo/Duo' },
+              { id: 'ranked_5s', label: 'Ranked 5s (5v5)' },
+              { id: 'flex', label: 'Ranked Flex' },
+              { id: 'all', label: 'Todas las colas' }
+            ].map(q => (
+              <button
+                key={q.id}
+                type="button"
+                className={`dpm-champions-queue-btn ${multiSearchQueue === q.id ? 'active' : ''}`}
+                onClick={() => setMultiSearchQueue(q.id)}
+              >
+                {q.label}
+              </button>
+            ))}
+          </div>
+        )}
+
         {/* 5-Column Scouting Grid */}
         {multiSearchPlayers.length === 0 ? (
           <div className="ms-empty-state">
@@ -2797,8 +2981,13 @@ export default function App() {
 
               const sum = col.summoner;
               const analytics = computeColumnAnalytics(col);
-              const { primaryRank, topRoles, streakCount, streakWin, topChamps } = analytics;
-              const recent10 = (col.matches || []).slice(0, 10);
+              const { primaryRank, topRoles, streakCount, streakWin, topChamps, displayRecent, seasonGamesCount, seasonWins, seasonLosses, seasonWinRate } = analytics;
+              const recent10 = displayRecent || (col.matches || []).slice(0, 10);
+              const wlBarData = primaryRank
+                ? { wins: primaryRank.wins, losses: primaryRank.losses, winRate: primaryRank.winRate }
+                : seasonGamesCount > 0
+                  ? { wins: seasonWins, losses: seasonLosses, winRate: seasonWinRate }
+                  : null;
 
               return (
                 <div key={col.key} className="ms-player-col">
@@ -2806,17 +2995,32 @@ export default function App() {
                   <div className="ms-tier-pills">
                     <span className="ms-year-pill">2026</span>
                     {sum.ranks?.solo && (
-                      <span className="ms-queue-pill" title="Ranked Solo/Duo">
+                      <span
+                        className="ms-queue-pill"
+                        title="Ranked Solo/Duo"
+                        onClick={() => setMultiSearchQueue('solo')}
+                        style={{ cursor: 'pointer', outline: multiSearchQueue === 'solo' ? '1px solid var(--accent-cyan)' : 'none' }}
+                      >
                         Solo {sum.ranks.solo.tier} {sum.ranks.solo.rank}
                       </span>
                     )}
                     {sum.ranks?.flex && (
-                      <span className="ms-queue-pill" title="Ranked Flex">
+                      <span
+                        className="ms-queue-pill"
+                        title="Ranked Flex"
+                        onClick={() => setMultiSearchQueue('flex')}
+                        style={{ cursor: 'pointer', outline: multiSearchQueue === 'flex' ? '1px solid var(--accent-cyan)' : 'none' }}
+                      >
                         Flex {sum.ranks.flex.tier} {sum.ranks.flex.rank}
                       </span>
                     )}
                     {sum.ranks?.ranked5s && (
-                      <span className="ms-queue-pill ms-queue-pill-5s" title="Ranked 5s">
+                      <span
+                        className="ms-queue-pill ms-queue-pill-5s"
+                        title="Ranked 5s"
+                        onClick={() => setMultiSearchQueue('ranked_5s')}
+                        style={{ cursor: 'pointer', outline: multiSearchQueue === 'ranked_5s' ? '1px solid #2ecc71' : 'none' }}
+                      >
                         5v5 {sum.ranks.ranked5s.tier} {sum.ranks.ranked5s.rank}
                       </span>
                     )}
@@ -2860,27 +3064,27 @@ export default function App() {
                   </div>
 
                   {/* Win / Loss Bar */}
-                  {primaryRank ? (
+                  {wlBarData ? (
                     <div className="ms-wl-row">
                       <div className="ms-wl-bar">
                         <div
                           className="ms-wl-fill-win"
-                          style={{ width: `${primaryRank.winRate}%` }}
+                          style={{ width: `${wlBarData.winRate}%` }}
                         >
-                          <span>{primaryRank.wins}W</span>
+                          <span>{wlBarData.wins}W</span>
                         </div>
                         <div
                           className="ms-wl-fill-loss"
-                          style={{ width: `${100 - primaryRank.winRate}%` }}
+                          style={{ width: `${100 - wlBarData.winRate}%` }}
                         >
-                          <span>{primaryRank.losses}L</span>
+                          <span>{wlBarData.losses}L</span>
                         </div>
                       </div>
                       <span
                         className="ms-wl-percent mono"
-                        style={{ color: primaryRank.winRate >= 50 ? 'var(--loss-color)' : 'var(--text-secondary)' }}
+                        style={{ color: wlBarData.winRate >= 50 ? 'var(--loss-color)' : 'var(--text-secondary)' }}
                       >
-                        {primaryRank.winRate}%
+                        {wlBarData.winRate}%
                       </span>
                     </div>
                   ) : (
