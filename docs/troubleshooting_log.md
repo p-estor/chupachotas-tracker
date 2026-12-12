@@ -90,3 +90,73 @@ Este documento registra problemas técnicos generales, bugs encontrados en produ
   2. **Corte de bucles en desconexiones `499` (`trackClientDisconnect`):** Detecta `req.on('aborted')` y `res.on('close')` (cuando `!res.writableEnded`) y detiene la iteración antes de iniciar nuevas descargas/pasos en `/api/summoner`, `/api/matches`, `/api/season-stats`, `/api/season-champions`, `resolvePlayerRanks` y `fetchMatchesConcurrently` (sin abortar llamadas ya en vuelo).
   3. **Purga con PUUIDs protegidos (`protected-puuids.json` + SoloQ Challenge):** `getProtectedPuuids()` combina `backend/protected-puuids.json` con los `puuid` devueltos por `getChallengePlayers({ strict: true })` (solo lectura sobre `dev.db`) para preservar sus filas y partidas en las 6 tablas durante `pruneDatabaseCache`. Falla cerrado ante errores de lectura/conexión y escala a `console.error` tras 4 abortos consecutivos; incluye `node backend/server.js --dry-run` y tope de cola en `leagueLimiter(1)` (`maxQueue=50`, `queueTimeoutMs=2000`). Verificado en `backend/test-circuit-breaker.js`.
   4. **Regla Nginx + Scripts de alerta Discord:** Rate limit específico por UA de scraper (`10r/m`, `burst=5`) en `/etc/nginx/conf.d/tracker-ratelimit.conf` (y borrador en `deploy/tracker-ratelimit.conf` limitando `tracker_api_global` solo a bots), `deploy/deploy.sh` y scripts en `/usr/local/bin/tracker-alert-{disk,db,scraper}.sh` con cooldown de 1h (leyendo `/etc/tracker-alerts.env`).
+
+## 13. Operación, Protección y Recuperación (Guía de Referencia)
+
+Resumen operativo autocontenido para mantenimiento y diagnóstico futuro sin depender de contexto previo:
+
+### 1. Qué pasó históricamente (Octubre y Diciembre de 2026)
+- **Dos incidentes de disco lleno (`SQLITE_FULL` en `/dev/vda1`, 8,7 GB):**
+  1. En octubre de 2026, bots sin filtro dispararon peticiones masivas de 150 partidas y llenaron `database.sqlite` hasta 2,4 GB.
+  2. El 11 de diciembre de 2026, una ráfaga de tráfico automatizado con `User-Agent` `X11; Linux x86_64 ... Chrome/159.0.0.0` desde múltiples direcciones rotativas generó ~106k peticiones diarias y disparó tablas que entonces no tenían tope (`player_season_matches` llegó a 4,3M filas y `summoner_directory` a 491k), llevando el disco al 100 % y abriendo el circuit breaker por 429 en `League-V4`.
+
+### 2. Capas de protección activas y dónde vive cada una
+- **Poda acotada y lista protegida (`backend/server.js` → `pruneDatabaseCache`):**
+  - Topes permanentes por `rowid`: `matches` (8.000), `player_season_matches` (150.000), `summoner_directory` (50.000), `summoners` (5.000), `player_ranks` (25.000 y <30 días), `player_season_champions` (1.500), más `db.all('PRAGMA incremental_vacuum(2000)')` (en `node-sqlite3`, `db.run` solo libera 1 página; debe usarse `db.all`).
+  - **Fail-closed:** `getProtectedPuuids()` combina los PUUIDs de `PROTECTED_PUUIDS_PATH` (o `backend/protected-puuids.json` si la variable no está definida) con `Player` de `soloq-challenge` (`dev.db` en modo `OPEN_READONLY`). Si falla cualquiera de las dos fuentes, la purga aborta sin borrar nada y tras 4 abortos seguidos registra `console.error`.
+  - **Por qué el fichero real vive fuera de Git:** el repositorio remoto es público; la lista real de PUUIDs protegidos va fuera del repo (ej. `/etc/tracker/protected-puuids.json` con permisos `600`, referenciada en `backend/.env` mediante `PROTECTED_PUUIDS_PATH`), evitando además ensuciar el árbol Git del VPS.
+  - **Simulación sin borrar:** `node backend/server.js --dry-run` (con el servicio parado o en solo lectura) muestra `deletable` y `protectedBelowCutoff` por tabla.
+- **Límites de cuota Riot (`backend/server.js`):**
+  - `leagueLimiter = createConcurrencyLimiter(1, { maxQueue: 50, queueTimeoutMs: 2000 })`: serializa `League-V4` a 1 petición simultánea, rechaza por encima de 50 en cola (`LIMITER_QUEUE_FULL`) o tras 2 s (`LIMITER_QUEUE_TIMEOUT`) y devuelve rangos cacheados/vacíos sin abrir falsamente el breaker.
+  - Circuit breaker (`leagueCircuitOpenUntil`) en `resolvePlayerRanks` y `/api/summoner`: ante HTTP `429`/`503`/`504`, bloquea nuevas llamadas a `League-V4` entre 10 s y 120 s según `Retry-After`.
+  - `matchLimiter = createConcurrencyLimiter(8)`: acota las descargas simultáneas de `Match-V5`.
+- **Corte ante desconexiones de cliente `499` (`trackClientDisconnect`):** marca peticiones abortadas (`req.on('aborted')` / `res.on('close')` antes de terminar) y detiene los bucles de descarga antes de lanzar nuevas iteraciones (sin cancelar llamadas Axios ya en vuelo).
+- **SQLite WAL y concurrencia (`backend/db.js`):** en `db.serialize` se fijan `busy_timeout = 5000`, `journal_mode = WAL`, `synchronous = NORMAL` y `journal_size_limit = 67108864` (64 MB) para eliminar errores `SQLITE_BUSY` y evitar crecimiento ilimitado de `-wal`.
+- **Nginx (`/etc/nginx/conf.d/tracker-ratelimit.conf` y `deploy/tracker-ratelimit.conf`):**
+  - `tracker_api_ip`: `10r/s` por IP (`burst=30 nodelay`).
+  - `tracker_api_global`: `12r/s` (`burst=40 nodelay`) aplicado **solo** a bots conocidos (`$is_tracker_bot = 1`; clave vacía para usuarios normales).
+  - `tracker_scraper`: `10r/m` (`burst=5 nodelay`, HTTP `429`) para la huella `X11; Linux x86_64.*Chrome/159\.0\.0\.0`. **Limitación importante:** depende por completo del `User-Agent`; si el extractor cambia de cabecera, el freno recae en `tracker_api_ip` y en las protecciones del backend.
+
+### 3. Sistema de alertas (cron, umbrales, rotación y pruebas)
+- **Scripts en el VPS (`/usr/local/bin/`, permisos `750`):**
+  - `tracker-alert-disk.sh` (cron `*/15 * * * *`): avisa si `/` alcanza `>= 85 %`.
+  - `tracker-alert-db.sh` (cron `*/15 * * * *`, copia versionada en `deploy/tracker-alert-db.sh`): suma `database.sqlite` + `-wal` + `-shm` y avisa si supera `700 MB`.
+  - `tracker-alert-scraper.sh` (cron `5 * * * *`): cuenta peticiones de `X11; Linux x86_64.*Chrome/159` en la hora anterior leyendo `access.log` y `access.log.1` y avisa si supera `>= 3000`.
+- **Log y rotación:** escriben errores a `/var/log/tracker-alerts.log` (`chmod 640`), rotado semanalmente por `/etc/logrotate.d/tracker-alerts` (4 rotaciones, comprimido, `copytruncate`).
+- **Cooldown:** máximo 1 aviso por hora (`3600 s`) por cada alerta mediante marcas `/tmp/tracker-alert-{disk,db,scraper}.last`.
+- **Fichero de configuración de avisos (`/etc/tracker-alerts.env`):** permisos `600`, solo `root`, **nunca en el repo ni en `crontab`**. Contiene una única asignación `CLAVE="https://..."` cuyo nombre exacto figura dentro de los tres scripts `/usr/local/bin/tracker-alert-*.sh`. Si falta o está vacío, los scripts fallan en stderr con código `1`.
+- **Cómo probar una alerta sin romper producción:**
+  1. Crear copia temporal bajando el umbral (ejemplo disco: `sed 's/-ge 85/-ge 1/' /usr/local/bin/tracker-alert-disk.sh > /tmp/test-alert-disk.sh`).
+  2. Ejecutar una vez `bash /tmp/test-alert-disk.sh` y confirmar recepción en Discord.
+  3. **Obligatorio al terminar:** borrar tanto `/tmp/test-alert-disk.sh` como `/tmp/tracker-alert-disk.last` para no silenciar alertas reales durante 1 hora.
+
+### 4. Despliegue y backup online de SQLite
+- **Despliegue estándar:** `bash /root/rift-tracker/deploy/deploy.sh`. Incluye guarda *fail-closed* que aborta si `git status --porcelain` no está vacío, ejecuta `git pull --ff-only`, corre `npm ci --omit=dev` solo si cambió `backend/package-lock.json`, valida `node -c backend/server.js` y reinicia `pm2 restart rift-tracker-backend --update-env`.
+- **Backup seguro con WAL activo:** **nunca** usar `cp` en caliente sobre `database.sqlite` mientras WAL esté activo (dejaría fuera transacciones en `-wal` o produciría copias inconsistentes). El CLI `sqlite3` no está instalado en el VPS, así que se usa la Online Backup API de Python:
+  ```bash
+  python3 -c "import sqlite3; s=sqlite3.connect('/root/rift-tracker/backend/database.sqlite', timeout=10); d=sqlite3.connect('/root/database.backup.sqlite'); s.backup(d); d.close(); s.close()"
+  python3 -c "import sqlite3; c=sqlite3.connect('/root/database.backup.sqlite'); print(c.execute('PRAGMA integrity_check').fetchall()); c.close()"
+  ```
+
+### 5. Vuelta atrás (Rollbacks)
+- **Volver SQLite de `WAL` a `DELETE`:**
+  1. `pm2 stop rift-tracker-backend`
+  2. Consolidar WAL y cambiar modo:
+     ```bash
+     python3 -c "import sqlite3; c=sqlite3.connect('/root/rift-tracker/backend/database.sqlite'); print(c.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()); print(c.execute('PRAGMA journal_mode=DELETE').fetchall()); c.close()"
+     ```
+  3. Verificar con `ls -lh /root/rift-tracker/backend/database.sqlite*` que no quedan `-wal` ni `-shm`.
+  4. Revertir `backend/db.js` en Git, hacer deploy/pull y arrancar `pm2 start rift-tracker-backend --update-env`.
+- **Revertir un despliegue de código:** parar `pm2 stop rift-tracker-backend`, restaurar desde el `.tgz` de `/root/rift-tracker-backup-*.tgz` (o hacer `git checkout <commit>` limpio si no requiere dependencias anteriores) y arrancar `pm2 start rift-tracker-backend --update-env`.
+
+### 6. Estado conocido y trampas actuales
+- **Frontend en producción (`/var/www/tracker/`):** los estáticos servidos actualmente se compilaron desde la rama `frontend-season-stats` (ya mergeada en `main` junto con la corrección de lint de `primaryRank`). **No recompilar `frontend/dist`** sin verificar antes el comportamiento en una compilación de prueba y revisar el baseline de ESLint pendiente.
+- **Rama `seo-allowlist` en pausa:** queda aislada con su lógica de SSR solo para bots autorizados. Para retomarla hará falta validar qué rutas entran en una allowlist reducida, añadir `noindex` al resto de perfiles fuera de ella y revisar la estrategia del sitemap estático.
+
+### 7. Chequeo rápido de salud (`tracker-health.sh`)
+- Ejecutar `/usr/local/bin/tracker-health.sh` (versión en repo: `deploy/tracker-health.sh`). Es estrictamente **de solo lectura** (usa conexión `mode=ro`, no lee `/etc/tracker-alerts.env` y no modifica ficheros ni procesos).
+- **Qué vigilar a las 24–48 h tras cualquier cambio:**
+  1. Sección **1 (Base de datos):** `journal_mode=wal`, `-wal` por debajo de `64 MB` y suma total muy por debajo de `700 MB`.
+  2. Sección **2 (Disco):** `/` por debajo del `80 %` y `/var/log` estable.
+  3. Sección **3 y 4 (PM2 y Logs):** todos los procesos `online`, `SQLITE_BUSY=0`, `Insert failed=0` y sin nuevos `Aborted (fail-closed)` (si el log histórico contiene alguno previo ya revisado, vigilar que no suba el contador).
+  4. Sección **6 (Alertas):** `/var/log/tracker-alerts.log` en `0 bytes` (o solo salidas esperadas) y `3` líneas activas en `crontab`.
