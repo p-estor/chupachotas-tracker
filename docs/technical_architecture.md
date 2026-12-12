@@ -55,7 +55,7 @@ Para evitar pantallas de carga bloqueantes al consultar 5 jugadores simultáneam
   - `CHALLENGE_DB_PATH`: Ruta al archivo `dev.db` de soloq-challenge.
 
 ### 3.2 Esquema de Base de Datos Local (`backend/database.sqlite`)
-Gestionado a través de `backend/db.js` con el driver `sqlite3` y el wrapper asíncrono `sqlite`:
+Gestionado a través de `backend/db.js` con el driver `sqlite3` y un wrapper de Promesas propio en modo `WAL` (`busy_timeout=5000`, `synchronous=NORMAL`, `journal_size_limit=67108864`):
 
 | Tabla | Propósito | Clave Primaria / Índices |
 | :--- | :--- | :--- |
@@ -73,7 +73,7 @@ El backend opera con una **Production API Key** (límite de 500 peticiones / 10s
 - **League-v4 (`/lol/league/v4/entries/by-puuid/...`):** Rangos clasificatorios (SoloQ, Flex SR).
 - **Match-v5 (`/lol/match/v5/matches/...`):**
   - Consulta de IDs de partidas por timestamp (`startTime=1767830400` para Season 2026).
-  - Descarga concurrente mediante lotes paralelos (`fetchMatchesConcurrently`) de 15 a 25 peticiones simultáneas, reduciendo los tiempos de descarga de 1 minuto a ~2 segundos.
+  - Descarga concurrente acotada mediante `matchLimiter(8)` (`fetchMatchesConcurrently`), mientras `League-V4` queda serializado mediante `leagueLimiter(1)` (`maxQueue=50`, `queueTimeoutMs=2000`) con circuit breaker (`429`/`503`/`504`) y corte temprano ante desconexiones de cliente `499` (`trackClientDisconnect`).
 
 ### 3.4 Sincronizador de Agregados Anuales de Campeones (`/api/season-champions`)
 Debido a que la API `Match-V5` de Riot purga el historial detallado tras ~4 meses de retención (impidiendo calcular estadísticas de jugadores que jugaron cientos de partidas en los primeros meses del año):
@@ -99,5 +99,6 @@ El backend detecta de forma transparente a los bots de motores de búsqueda (`Go
   - PM2 gestiona el proceso `rift-tracker-backend` con auto-reinicio ante fallos (`pm2 restart rift-tracker-backend --update-env`).
   - Nginx redirige el tráfico HTTPS hacia el frontend compilado en `/var/www/tracker/` y enruta `/api/` hacia `http://localhost:5000`.
 - **Salvaguardas de Disco (8.7GB Bounded Storage):**
-  - Auto-purgado aleatorio periódico en `server.js` para mantener `matches` acotada a las 25.000 partidas más recientes y `summoner_directory` a 500.000 registros.
+  - Auto-purgado unificado (`pruneDatabaseCache` en `backend/server.js`, cada 15 min y tras descargas con cooldown de 5 min) con topes por tabla (`matches`: 8.000, `player_season_matches`: 150.000, `summoner_directory`: 50.000, `summoners`: 5.000, `player_ranks`: 25.000 y `<30d`, `player_season_champions`: 1.500), protección *fail-closed* de PUUIDs clave (`PROTECTED_PUUIDS_PATH` fuera de Git o `backend/protected-puuids.json`) y `db.all('PRAGMA incremental_vacuum(2000)')`.
+  - Despliegue reproducible con `deploy/deploy.sh` (guarda de árbol limpio) y chequeo de solo lectura con `/usr/local/bin/tracker-health.sh` (`deploy/tracker-health.sh`).
   - La tabla `player_season_matches` almacena únicamente 12 columnas primitivas por participante, permitiendo conservar todo el año de partidas clasificatorias con un consumo marginal de almacenamiento.
