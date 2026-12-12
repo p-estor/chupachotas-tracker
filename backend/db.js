@@ -12,6 +12,11 @@ const db = new sqlite3.Database(dbPath, (err) => {
 
 // Serialize tables creation
 db.serialize(() => {
+  // WAL + busy_timeout to avoid SQLITE_BUSY under concurrent writes/reads
+  db.run('PRAGMA journal_mode = WAL');
+  db.run('PRAGMA synchronous = NORMAL');
+  db.run('PRAGMA busy_timeout = 5000');
+
   // 1. Summoners profile cache table
   // Key: name_tag (lowercase) e.g., "xkai_uwu"
   db.run(`
