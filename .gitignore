@@ -21,6 +21,7 @@ backend/database.sqlite
 # Scratch, debug scripts & test files
 scratch/
 test-*
+!backend/test-circuit-breaker.js
 test_*
 check_*
 check-*

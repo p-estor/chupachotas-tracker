@@ -3,39 +3,14 @@ const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
 const db = require('./db');
-const sqlite3 = require('sqlite3').verbose();
 const path = require('path');
 const fs = require('fs');
 
-// Connection to soloq_challenge SQLite database for Leaderboard integration
-const candidateSoloqPaths = [
-  process.env.CHALLENGE_DB_PATH,
-  path.resolve(__dirname, '../../chupachotas-soloq/dev.db'),
-  '/root/chupachotas-soloq/dev.db',
-  path.resolve(__dirname, '../../soloq_challenge/dev.db')
-].filter(Boolean);
-
-let challengeDbPath = candidateSoloqPaths.find(p => {
-  try { return fs.existsSync(p); } catch (e) { return false; }
-}) || candidateSoloqPaths[0];
-
-let challengeDb = null;
-let challengeDbConnected = false;
-
-try {
-  challengeDb = new sqlite3.Database(challengeDbPath, sqlite3.OPEN_READONLY, (err) => {
-    if (err) {
-      console.error('Error connecting to soloq_challenge SQLite database:', err.message);
-      challengeDbConnected = false;
-    } else {
-      console.log(`Connected to soloq_challenge SQLite database successfully at: ${challengeDbPath}`);
-      challengeDbConnected = true;
-    }
-  });
-} catch (e) {
-  challengeDbConnected = false;
-}
-
+// Participants of the SoloQ Challenge (chupachotas.es, same VPS): the cache purge must never delete them
+const CHALLENGE_API_URL = process.env.CHALLENGE_API_URL || 'http://127.0.0.1:3002/api/v1/participants';
+const CHALLENGE_EDITIONS = (process.env.CHALLENGE_EDITIONS || '2026,current').split(',').map(e => e.trim()).filter(Boolean);
+// Touched after every successful purge; deploy/tracker-alert-db.sh warns when it gets too old
+const PRUNE_OK_FILE = process.env.PRUNE_OK_FILE || '/var/tmp/tracker-prune.ok';
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -212,14 +187,40 @@ function loadProtectedPuuidsFile(filePath = process.env.PROTECTED_PUUIDS_PATH ||
   return rawList.map(p => String(p || '').trim()).filter(Boolean);
 }
 
-async function getProtectedPuuids({ filePath, fetchChallengePlayers = () => getChallengePlayers({ strict: true }) } = {}) {
+// Fail-closed: throws unless every edition returns a valid, non-empty list. Erased players have a null puuid and are skipped.
+async function fetchChallengeParticipants({ url = CHALLENGE_API_URL, editions = CHALLENGE_EDITIONS, timeoutMs = 5000 } = {}) {
+  const lists = await Promise.all(editions.map(async (edition) => {
+    try {
+      const { data } = await axios.get(url, { params: { edition }, timeout: timeoutMs, maxRedirects: 0, proxy: false });
+      const list = data?.participants;
+      if (!Array.isArray(list)) throw new Error('unexpected JSON');
+      if (list.length === 0) throw new Error('empty participant list');
+      if (!list.every(p => p && (p.puuid === null || (typeof p.puuid === 'string' && p.puuid.trim())))) {
+        throw new Error('unexpected participant format');
+      }
+      return list.filter(p => p.puuid !== null);
+    } catch (err) {
+      throw new Error(`challenge participants (edition ${edition}): ${err.message}`);
+    }
+  }));
+  const participants = lists.flat();
+  if (participants.length === 0) throw new Error('challenge participants: no valid PUUID in any edition');
+  return participants;
+}
+
+async function getProtectedPuuids({ filePath, fetchChallengePlayers = fetchChallengeParticipants } = {}) {
   const fromFile = loadProtectedPuuidsFile(filePath);
   const players = await fetchChallengePlayers();
-  if (!Array.isArray(players)) {
-    throw new Error('Invalid challenge players response');
-  }
-  const fromChallenge = players.map(p => String(p?.puuid || '').trim()).filter(Boolean);
+  const fromChallenge = players.map(p => p.puuid.trim());
   return [...new Set([...fromFile, ...fromChallenge])];
+}
+
+function markPruneOk(file) {
+  try {
+    fs.writeFileSync(file, `${new Date().toISOString()}\n`);
+  } catch (err) {
+    console.warn(`[DB Auto-Prune] Purge finished but could not update ${file}: ${err.message}`);
+  }
 }
 
 async function pruneTableToLimit(tableName, keepLimit, protectedPuuids = [], dbClient = db) {
@@ -396,6 +397,8 @@ async function pruneDatabaseCache(force = false, options = {}) {
     // ponytail: node-sqlite3 db.run() steps PRAGMA incremental_vacuum(N) only once (1 page); db.all() drains all N pages.
     await dbClient.all('PRAGMA incremental_vacuum(2000)');
     consecutivePruneAborts = 0;
+    const okFile = options.okFile || (dbClient === db ? PRUNE_OK_FILE : null);
+    if (okFile) markPruneOk(okFile);
     return true;
   } catch (err) {
     console.error('[DB Auto-Prune] Error:', err.message);
@@ -501,46 +504,11 @@ app.get('/api/summoner/:region/:gameName/:tagLine', async (req, res) => {
 
     console.log(`[Cache Miss] Fetching summoner data from Riot for ${cacheKey}`);
 
-    let puuid = null;
-    let officialName = gameName;
-    let officialTag = tagLine;
-
-    // Try to resolve PUUID from the SoloQ Challenge database first to save API calls
-    if (challengeDb && challengeDbConnected) {
-      try {
-        const challengePlayer = await new Promise((resolve) => {
-          const timer = setTimeout(() => resolve(null), 300); // 300ms fail-safe: never hang if DB locks
-          challengeDb.get(
-            'SELECT puuid, gameName, tagLine FROM Player WHERE LOWER(gameName) = ? AND LOWER(tagLine) = ?',
-            [normalizedGameName, normalizedTagLine],
-            (err, row) => {
-              clearTimeout(timer);
-              if (err) resolve(null);
-              else resolve(row);
-            }
-          );
-        });
-        
-        if (challengePlayer && challengePlayer.puuid) {
-          console.log(`[Challenge DB Hit] Resolved PUUID for ${gameName}#${tagLine} from SoloQ Challenge DB`);
-          puuid = challengePlayer.puuid;
-          officialName = challengePlayer.gameName;
-          officialTag = challengePlayer.tagLine;
-        }
-      } catch (dbErr) {
-        console.error('Failed to query challenge Player table:', dbErr.message);
-      }
-    }
-
-    if (!puuid) {
-      // Step A: Get PUUID from Riot Account-v1
-      const accountUrl = `https://${route}.api.riotgames.com/riot/account/v1/accounts/by-riot-id/${encodeURIComponent(gameName)}/${encodeURIComponent(tagLine)}`;
-      console.log(`Calling Riot Account API: ${accountUrl}`);
-      const accountResponse = await axios.get(accountUrl, getRiotHeaders());
-      puuid = accountResponse.data.puuid;
-      officialName = accountResponse.data.gameName;
-      officialTag = accountResponse.data.tagLine;
-    }
+    // Step A: Get PUUID from Riot Account-v1
+    const accountUrl = `https://${route}.api.riotgames.com/riot/account/v1/accounts/by-riot-id/${encodeURIComponent(gameName)}/${encodeURIComponent(tagLine)}`;
+    console.log(`Calling Riot Account API: ${accountUrl}`);
+    const accountResponse = await axios.get(accountUrl, getRiotHeaders());
+    const { puuid, gameName: officialName, tagLine: officialTag } = accountResponse.data;
 
     if (isCancelled()) return;
 
@@ -1565,84 +1533,6 @@ app.get('/api/sitemap.xml', async (req, res) => {
   }
 });
 
-// soloq_challenge integration helper and endpoint
-const TIER_BASE_LP = {
-  'IRON': 0,
-  'BRONZE': 400,
-  'SILVER': 800,
-  'GOLD': 1200,
-  'PLATINUM': 1600,
-  'EMERALD': 2000,
-  'DIAMOND': 2400,
-  'MASTER': 2800,
-  'GRANDMASTER': 2800,
-  'CHALLENGER': 2800
-};
-
-const DIVISION_LP = {
-  'IV': 0,
-  'III': 100,
-  'II': 200,
-  'I': 300
-};
-
-function getPlayerGlobalLp(tier, rank, lp) {
-  const normTier = (tier || 'UNRANKED').toUpperCase();
-  const normRank = (rank || '').toUpperCase();
-  const base = TIER_BASE_LP[normTier] || 0;
-  
-  if (['MASTER', 'GRANDMASTER', 'CHALLENGER'].includes(normTier)) {
-    return base + (lp || 0);
-  }
-  
-  const divLp = DIVISION_LP[normRank] || 0;
-  return base + divLp + (lp || 0);
-}
-
-function getChallengePlayers({ strict = false } = {}) {
-  if (!challengeDb || !challengeDbConnected) {
-    if (strict) return Promise.reject(new Error('soloq_challenge database is not connected'));
-    return Promise.resolve([]);
-  }
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      if (strict) reject(new Error('soloq_challenge query timed out'));
-      else resolve([]);
-    }, 500);
-    challengeDb.all(
-      'SELECT id, gameName, tagLine, alias, puuid, profileIconId, tier, rank, leaguePoints, wins, losses FROM Player',
-      [],
-      (err, rows) => {
-        clearTimeout(timer);
-        if (err) {
-          if (strict) reject(err);
-          else resolve([]);
-        } else {
-          resolve(rows || []);
-        }
-      }
-    );
-  });
-}
-
-app.get('/api/challenge/players', async (req, res) => {
-  try {
-    const players = await getChallengePlayers();
-    
-    // Calculate global LP and sort descendently
-    const sortedPlayers = players.map(p => {
-      const globalLp = getPlayerGlobalLp(p.tier, p.rank, p.leaguePoints);
-      return { ...p, globalLp };
-    }).sort((a, b) => b.globalLp - a.globalLp);
-    
-    res.json(sortedPlayers);
-  } catch (error) {
-    console.error('Failed to fetch challenge players:', error.message);
-    res.status(500).json({ error: 'Failed to fetch challenge players from soloq_challenge database' });
-  }
-});
-
-
 const BOT_QUEUE_NAMES = {
   420: 'Ranked Solo/Duo',
   440: 'Ranked Flex',
@@ -1901,7 +1791,6 @@ app.get('/api/bot-seo/:region/:gameName/:tagLine', async (req, res) => {
 if (require.main === module) {
   if (process.argv.includes('--dry-run')) {
     (async () => {
-      await new Promise(r => setTimeout(r, 400));
       const res = await pruneDatabaseCache(true, { dryRun: true });
       if (!res || res.aborted) {
         console.error('Prune --dry-run aborted:', res?.error || 'unknown error');
@@ -1936,6 +1825,7 @@ module.exports = {
   resolvePlayerRanks,
   fetchMatchesConcurrently,
   loadProtectedPuuidsFile,
+  fetchChallengeParticipants,
   getProtectedPuuids,
   pruneTableToLimit,
   inspectTablePrune,
