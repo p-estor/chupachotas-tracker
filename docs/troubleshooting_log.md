@@ -57,10 +57,10 @@ Este documento registra problemas técnicos generales, bugs encontrados en produ
   1. Se formateó con saltos de línea estrictos el archivo `.env` tanto en local como en producción (`/root/rift-tracker/backend/.env`), verificando la respuesta directa de Riot con `HTTP 200 OK`.
   2. En `backend/server.js`, se añadieron candidatos automáticos para ubicar la base de `dev.db` (`/root/chupachotas-soloq/dev.db`), se introdujo la bandera `challengeDbConnected`, y se envolvió la consulta en un temporizador de seguridad (*fail-safe* de 300ms) para que la búsqueda de invocadores continúe al instante sin bloquearse jamás si la base externa no está disponible.
 
-## 9. Fallo al buscar Riot IDs con espacios dentro del TagLine o caracteres invisibles bidi (ej. `The6Caco6Daemon6 #七草 ナズ`)
-* **El Problema:** El tracker devolvía `404 Summoner not found` al buscar jugadores cuyo `tagLine` contiene espacios internos y caracteres CJK (ej. `The6Caco6Daemon6 #七草 ナズ`) o al pegar nombres copiados desde el cliente de LoL.
+## 9. Fallo al buscar Riot IDs con espacios dentro del TagLine o caracteres invisibles bidi (ej. `JugadorInventado #ねこ いぬ`)
+* **El Problema:** El tracker devolvía `404 Summoner not found` al buscar jugadores cuyo `tagLine` contiene espacios internos y caracteres CJK (ej. `JugadorInventado #ねこ いぬ`) o al pegar nombres copiados desde el cliente de LoL.
 * **Causa Raíz:**
-  1. En `parseMultiSearchInput` (`frontend/src/App.jsx`), se ejecutaba `.split(/\s+/)[0]` sobre el `tagLine`, truncando `"七草 ナズ"` a `"七草"`.
+  1. En `parseMultiSearchInput` (`frontend/src/App.jsx`), se ejecutaba `.split(/\s+/)[0]` sobre el `tagLine`, truncando `"ねこ いぬ"` a `"ねこ"`.
   2. En el buscador individual (`handleSearch` / `performSearch` en `frontend/src/App.jsx` y `/api/summoner` en `backend/server.js`), no se limpiaban los caracteres Unicode invisibles de aislamiento bidireccional (`\u2066`, `\u2069`, `\u200B-\u200F`, `\u202A-\u202E`, `\uFEFF`), lo que impedía que `.trim()` eliminase el espacio previo a `#` cuando quedaba encerrado entre `\u2069` y `\u2066`.
 * **La Solución:**
   1. Se eliminó `.split(/\s+/)[0]` en `parseMultiSearchInput` (`frontend/src/App.jsx`) para conservar espacios internos válidos en los tags de Riot.
