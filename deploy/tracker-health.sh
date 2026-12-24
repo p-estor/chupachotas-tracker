@@ -143,7 +143,7 @@ for label, path in logs.items():
         lines = f.readlines()
     busy = sum(1 for ln in lines if "SQLITE_BUSY" in ln)
     ins = sum(1 for ln in lines if "Insert failed" in ln)
-    aborted = sum(1 for ln in lines if "Aborted (fail-closed)" in ln)
+    aborted = sum(1 for ln in lines if "[DB Auto-Prune]" in ln and "fail-closed" in ln)
     cb = sum(1 for ln in lines[-3000:] if "Circuit Breaker] Opened" in ln)
     totals["SQLITE_BUSY"] += busy
     totals["Insert failed"] += ins
