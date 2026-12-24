@@ -103,9 +103,9 @@ Resumen operativo autocontenido para mantenimiento y diagnóstico futuro sin dep
 ### 2. Capas de protección activas y dónde vive cada una
 - **Poda acotada y lista protegida (`backend/server.js` → `pruneDatabaseCache`):**
   - Topes permanentes por `rowid`: `matches` (8.000), `player_season_matches` (150.000), `summoner_directory` (50.000), `summoners` (5.000), `player_ranks` (25.000 y <30 días), `player_season_champions` (1.500), más `db.all('PRAGMA incremental_vacuum(2000)')` (en `node-sqlite3`, `db.run` solo libera 1 página; debe usarse `db.all`).
-  - **Fail-closed:** `getProtectedPuuids()` combina los PUUIDs de `PROTECTED_PUUIDS_PATH` (o `backend/protected-puuids.json` si la variable no está definida) con `Player` de `soloq-challenge` (`dev.db` en modo `OPEN_READONLY`). Si falla cualquiera de las dos fuentes, la purga aborta sin borrar nada y tras 4 abortos seguidos registra `console.error`.
+  - **Fail-closed:** `getProtectedPuuids()` combina los PUUIDs de `PROTECTED_PUUIDS_PATH` (o `backend/protected-puuids.json` si la variable no está definida) con los participantes que devuelve la web del reto (`GET /api/v1/participants`, ver sección 14). Si falla cualquiera de las fuentes, la purga aborta sin borrar nada y tras 4 abortos seguidos registra `console.error`.
   - **Por qué el fichero real vive fuera de Git:** el repositorio remoto es público; la lista real de PUUIDs protegidos va fuera del repo (ej. `/etc/tracker/protected-puuids.json` con permisos `600`, referenciada en `backend/.env` mediante `PROTECTED_PUUIDS_PATH`), evitando además ensuciar el árbol Git del VPS.
-  - **Simulación sin borrar:** `node backend/server.js --dry-run` (con el servicio parado o en solo lectura) muestra `deletable` y `protectedBelowCutoff` por tabla.
+  - **Simulación sin borrar:** `cd /root/rift-tracker/backend && node server.js --dry-run` (desde esa carpeta, o no se lee su `.env`) muestra `deletable` y `protectedBelowCutoff` por tabla.
 - **Límites de cuota Riot (`backend/server.js`):**
   - `leagueLimiter = createConcurrencyLimiter(1, { maxQueue: 50, queueTimeoutMs: 2000 })`: serializa `League-V4` a 1 petición simultánea, rechaza por encima de 50 en cola (`LIMITER_QUEUE_FULL`) o tras 2 s (`LIMITER_QUEUE_TIMEOUT`) y devuelve rangos cacheados/vacíos sin abrir falsamente el breaker.
   - Circuit breaker (`leagueCircuitOpenUntil`) en `resolvePlayerRanks` y `/api/summoner`: ante HTTP `429`/`503`/`504`, bloquea nuevas llamadas a `League-V4` entre 10 s y 120 s según `Retry-After`.
@@ -120,7 +120,7 @@ Resumen operativo autocontenido para mantenimiento y diagnóstico futuro sin dep
 ### 3. Sistema de alertas (cron, umbrales, rotación y pruebas)
 - **Scripts en el VPS (`/usr/local/bin/`, permisos `750`):**
   - `tracker-alert-disk.sh` (cron `*/15 * * * *`): avisa si `/` alcanza `>= 85 %`.
-  - `tracker-alert-db.sh` (cron `*/15 * * * *`, copia versionada en `deploy/tracker-alert-db.sh`): suma `database.sqlite` + `-wal` + `-shm` y avisa si supera `700 MB`.
+  - `tracker-alert-db.sh` (cron `*/15 * * * *`, copia versionada en `deploy/tracker-alert-db.sh`): suma `database.sqlite` + `-wal` + `-shm` y avisa si supera `700 MB`. También avisa una vez si la limpieza lleva más de 60 min sin terminar bien, y otra al recuperarse (ver sección 14).
   - `tracker-alert-scraper.sh` (cron `5 * * * *`): cuenta peticiones de `X11; Linux x86_64.*Chrome/159` en la hora anterior leyendo `access.log` y `access.log.1` y avisa si supera `>= 3000`.
 - **Log y rotación:** escriben errores a `/var/log/tracker-alerts.log` (`chmod 640`), rotado semanalmente por `/etc/logrotate.d/tracker-alerts` (4 rotaciones, comprimido, `copytruncate`).
 - **Cooldown:** máximo 1 aviso por hora (`3600 s`) por cada alerta mediante marcas `/tmp/tracker-alert-{disk,db,scraper}.last`.
@@ -160,3 +160,119 @@ Resumen operativo autocontenido para mantenimiento y diagnóstico futuro sin dep
   2. Sección **2 (Disco):** `/` por debajo del `80 %` y `/var/log` estable.
   3. Sección **3 y 4 (PM2 y Logs):** todos los procesos `online`, `SQLITE_BUSY=0`, `Insert failed=0` y sin nuevos `Aborted (fail-closed)` (si el log histórico contiene alguno previo ya revisado, vigilar que no suba el contador).
   4. Sección **6 (Alertas):** `/var/log/tracker-alerts.log` en `0 bytes` (o solo salidas esperadas) y `3` líneas activas en `crontab`.
+
+## 14. El tracker deja de leer la base de la web antigua del reto
+* **El Problema:** El backend abría directamente la base SQLite de la web antigua del SoloQ Challenge (`/root/chupachotas-soloq/dev.db`), ya sustituida por <https://chupachotas.es>. Esa carpeta no se podía borrar: sin ella, la limpieza de caché se cancelaba siempre y el disco podía volver a llenarse. Además, `tracker-health.sh` no contaba **ningún** aborto de la limpieza, porque buscaba un texto que no coincidía con el del log.
+* **La Solución:**
+  1. **Eliminados** la conexión a `dev.db`, `CHALLENGE_DB_PATH`, `/api/challenge/players` y el atajo del buscador. Todas las búsquedas usan la caché propia y Riot. A cambio, un enlace con un Riot ID antiguo puede dar 404 si el jugador se cambió el nombre.
+  2. **Limpieza protegida por HTTP:** `fetchChallengeParticipants()` pide cada edición de `CHALLENGE_EDITIONS` a `CHALLENGE_API_URL`. Si una sola falla (5 s sin respuesta, error HTTP, JSON inesperado o lista vacía), no se borra nada y queda un aviso en el log. Los jugadores con datos borrados (`puuid` nulo) se ignoran.
+  3. **Aviso de limpieza bloqueada:** el backend actualiza `/var/tmp/tracker-prune.ok` tras cada limpieza correcta, aunque no hubiera nada que borrar. `tracker-alert-db.sh` avisa una vez en Discord si pasa de 60 min y otra vez al recuperarse. **Por qué 60 min:** la limpieza corre cada 15 min y lo normal es no pasar de unos 20 sin éxito; llegar a 60 exige unos 3 fallos seguidos, así que reiniciar la web del reto no avisa.
+  4. `tracker-health.sh` cuenta ya todos los abortos. La primera ejecución puede mostrar un salto por los antiguos.
+* **Regla: misma aplicación de Riot.** El tracker y la web del reto deben usar siempre claves de la **misma aplicación de Riot**. Los PUUID van cifrados por aplicación: si una de las dos cambia a otra, dejan de coincidir y la limpieza ya no protege a los participantes, **sin dar ningún error**. Comprobado en diciembre de 2026: usan la misma clave.
+* **Cada año:** `current` es la última edición empezada. Al empezar la siguiente a 2027, hay que añadir `2027` a `CHALLENGE_EDITIONS` en `backend/.env` (`2026,2027,current`) y reiniciar. No se puede añadir una edición que aún no exista: el 404 bloquea la limpieza.
+
+### Guía para el VPS
+
+> **`/root/chupachotas-soloq` no se toca hasta el paso 6.** Volver atrás en el tracker deja de ser posible en cuanto se borre esa carpeta: el código anterior necesita su `dev.db` para limpiar la caché.
+
+**1. Comprobaciones previas** (no cambian nada en producción)
+
+```bash
+cd /root/rift-tracker
+git status                      # rama main y árbol limpio: si no, deploy.sh se detiene
+git rev-parse HEAD | tee /root/tracker-commit-anterior.txt
+ls -l backend/test-circuit-breaker.js
+```
+
+Si el último comando encuentra el archivo, apártalo. Ahora está en Git, `git status` **no** lo muestra porque estaba ignorado, y `git pull` lo sobrescribiría sin avisar:
+
+```bash
+mv backend/test-circuit-breaker.js /root/test-circuit-breaker.vps.js
+```
+
+Compara los scripts instalados con los del repositorio **antes** de actualizar. Sin salida, son iguales; si hay diferencias, se cambiaron a mano y hay que pasarlas al repositorio antes de seguir:
+
+```bash
+diff /usr/local/bin/tracker-alert-db.sh deploy/tracker-alert-db.sh
+diff /usr/local/bin/tracker-health.sh deploy/tracker-health.sh
+```
+
+La web del reto debe responder `200` a las dos ediciones:
+
+```bash
+for e in 2026 current; do curl -s -o /dev/null -w "$e %{http_code}\n" "http://127.0.0.1:3002/api/v1/participants?edition=$e"; done
+```
+
+**2. Simular la limpieza con el código nuevo, sin desplegarlo**
+
+Con la rama ya fusionada y subida a `main`. Hay que lanzarlo desde `backend/`, o no se lee su `.env`:
+
+```bash
+cd /root/rift-tracker && git fetch
+cd backend
+node server.js --dry-run
+git show origin/main:backend/server.js > server.nuevo.js
+node server.nuevo.js --dry-run
+rm server.nuevo.js
+```
+
+`Protected PUUIDs loaded` y `protectedTotal` deben ser casi iguales en las dos salidas. Pueden bajar un poco si a algún participante se le han borrado los datos, o subir si hay una edición más. **Si `protectedTotal` cae mucho o la simulación se cancela, no despliegues.**
+
+**3. Desplegar**
+
+```bash
+bash /root/rift-tracker/deploy/deploy.sh
+```
+
+**4. Ver al menos una limpieza correcta** (hasta 20 min después)
+
+```bash
+cat /var/tmp/tracker-prune.ok
+grep "DB Auto-Prune" /root/.pm2/logs/rift-tracker-backend-error.log | tail -5
+```
+
+El primero debe mostrar una fecha **posterior al despliegue** (en UTC). Un archivo vacío no vale: lo crea el script de alertas, no la limpieza. En el segundo no debe haber abortos nuevos.
+
+**5. Instalar los scripts, guardando copia**
+
+```bash
+cp -p /usr/local/bin/tracker-alert-db.sh /root/tracker-alert-db.sh.anterior
+cp -p /usr/local/bin/tracker-health.sh /root/tracker-health.sh.anterior
+install -m 750 /root/rift-tracker/deploy/tracker-alert-db.sh /usr/local/bin/tracker-alert-db.sh
+install -m 750 /root/rift-tracker/deploy/tracker-health.sh /usr/local/bin/tracker-health.sh
+/usr/local/bin/tracker-alert-db.sh; echo "salida: $?"
+/usr/local/bin/tracker-health.sh
+```
+
+La salida debe ser `0`. El cron no cambia: siguen siendo 3 líneas.
+
+**Vuelta atrás** (solo mientras exista `/root/chupachotas-soloq`)
+
+```bash
+cd /root/rift-tracker
+git switch --detach "$(cat /root/tracker-commit-anterior.txt)"
+node -c backend/server.js && pm2 restart rift-tracker-backend --update-env
+```
+
+Si ya se había hecho el paso 5, hay que restaurar también los scripts: el código anterior no actualiza la marca y el aviso nuevo saltaría sin motivo.
+
+```bash
+install -m 750 /root/tracker-alert-db.sh.anterior /usr/local/bin/tracker-alert-db.sh
+install -m 750 /root/tracker-health.sh.anterior /usr/local/bin/tracker-health.sh
+rm -f /var/tmp/tracker-prune.ok /tmp/tracker-alert-prune.last
+```
+
+Para volver después a la versión nueva: `git switch main` y `deploy.sh`. Si `main` ya está al día, `deploy.sh` reinicia igualmente.
+
+**6. Retirar la web antigua**
+
+Solo cuando se cumplan las dos condiciones del paso 4: **al menos una limpieza correcta con el código nuevo y la marca actualizada**. Mejor esperar un día y repetirlo. Antes de borrar, comprueba que nada más la usa:
+
+```bash
+crontab -l | grep -n soloq
+grep -rnE "chupachotas-soloq([/\"';[:space:]]|$)" /etc/nginx /etc/cron* /etc/logrotate.d /etc/systemd/system /usr/local/bin
+pm2 list
+ls -la /root/chupachotas-soloq
+```
+
+Retira el cron `soloq-sync` antiguo y `/etc/logrotate.d/soloq-sync` si siguen ahí. **No confundas la carpeta con `/root/chupachotas-soloq-2027`, `/root/chupachotas-soloq-2027-data` ni otras parecidas, que son de la web nueva.** Guarda fuera del VPS una copia de `dev.db` si la quieres conservar: el borrado no se puede deshacer y, desde ese momento, **tampoco se puede volver al código anterior del tracker**. Después, quita `CHALLENGE_DB_PATH` de `backend/.env` si estaba: ya no se usa.

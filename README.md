@@ -22,7 +22,7 @@ El proyecto está diseñado bajo una arquitectura desacoplada en dos capas princ
 Para garantizar el rendimiento óptimo del sistema y sortear los límites de peticiones impuestos por la API de Riot Games, la plataforma implementa técnicas avanzadas de diseño de software:
 
 ### 1. Sistema de Caché Híbrida Inteligente (SQLite)
-*   **Perfiles de Invocador (TTL):** Los datos de perfil se almacenan temporalmente y se refrescan cada 5 minutos para evitar saturar la cuota de la API.
+*   **Perfiles de Invocador (TTL):** Los datos de perfil se almacenan temporalmente y se refrescan cada 30 minutos para evitar saturar la cuota de la API.
 *   **Partidas Inmutables:** El historial de partidas se comporta como una caché de solo lectura. Cuando un usuario solicita su perfil, el backend consulta a Riot los IDs de partidas recientes, contrasta en SQLite cuáles ya están guardadas, y recupera en local dichas partidas en un tiempo récord de **<5ms**. Únicamente se solicita a la API de Riot el scoreboard detallado de las partidas nuevas que no estén en la base de datos local, ahorrando más de un 80% de llamadas externas.
 
 ### 2. Buscador Inteligente con Autocompletado
@@ -39,7 +39,7 @@ Para garantizar el rendimiento óptimo del sistema y sortear los límites de pet
 ## 🔗 Integración con `soloq-challenge` (Next.js)
 
 El tracker funciona de forma integrada con el ranking de la web principal:
-1.  **Base de Datos Compartida:** El backend del tracker lee directamente el archivo de base de datos de producción SQLite del SoloQ Challenge (`dev.db`) para mostrar en tiempo real la clasificación activa de sus 18 participantes desde la página de inicio.
+1.  **Participantes protegidos:** la limpieza de caché nunca borra a los participantes del reto. El backend los pide a la web del reto (`GET /api/v1/participants`), por defecto las ediciones `2026` y `current`. Si no obtiene una lista válida, no borra nada.
 2.  **Enrutamiento Dinámico:** El feed de actividad reciente de la web principal redirige las partidas individuales de forma directa al tracker usando la estructura de URLs con query-string:
     `https://tracker.chupachotas.es/euw/{gameName}-{tagLine}?match={matchId}`
     Al abrirse, el tracker localiza al invocador en caché, recupera la partida y realiza un desplazamiento suave de pantalla (*smooth scroll*) para posicionar la partida directamente ante el usuario.
@@ -64,14 +64,21 @@ Crea un archivo `.env` en la raíz de la carpeta `/backend` con los siguientes c
 ```env
 PORT=5000
 RIOT_API_KEY="RGAPI-tu-clave-aqui"
-# Enlace a la base de datos de soloq-challenge (modo solo lectura)
-CHALLENGE_DB_PATH="../../chupachotas-soloq/dev.db"
+# Opcionales. Participantes del reto que la limpieza de caché no debe borrar (valores por defecto):
+# CHALLENGE_API_URL=http://127.0.0.1:3002/api/v1/participants
+# CHALLENGE_EDITIONS=2026,current
 ```
 Inicia el backend en desarrollo:
 ```bash
 npm run dev
 ```
 El servidor de API local se levantará en `http://localhost:5000`.
+
+Para ejecutar los tests del backend:
+```bash
+npm test
+```
+No necesitan `.env`: usan una base temporal y un servidor simulado, sin tocar `database.sqlite` ni llamar a Riot o a la web del reto.
 
 ### 3. Configurar el Frontend
 En una nueva terminal, accede a `/frontend`, instala las dependencias e inicia el servidor de desarrollo de Vite:

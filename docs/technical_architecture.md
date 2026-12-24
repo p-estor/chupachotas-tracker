@@ -6,13 +6,13 @@ Documentación técnica detallada de la arquitectura de software, modelos de dat
 
 ## 1. Visión General del Sistema
 
-Chupachotas Tracker es una plataforma web de auditoría y análisis estadístico profundo de partidas de League of Legends para la región de Europa Occidental (EUW), con soporte multirregión y acoplamiento de solo lectura con el ecosistema de torneos de `soloq-challenge`.
+Chupachotas Tracker es una plataforma web de auditoría y análisis estadístico profundo de partidas de League of Legends para la región de Europa Occidental (EUW), con soporte multirregión y consulta de solo lectura a la web del SoloQ Challenge ([chupachotas.es](https://chupachotas.es)).
 
 ### Componentes Principales
 1. **Frontend SPA:** Aplicación web interactiva desarrollada en **React 19 + Vite 8** (JavaScript ESNext puro / JSX).
 2. **Backend API:** Servidor HTTP en **Node.js (Express)** que orquesta la resolución de identidades de Riot Games, la ingesta masiva de partidas, la sincronización de agregados históricos y la mitigación de cuotas.
 3. **Caché Propia (SQLite `database.sqlite`):** Base de datos local inmutable con gestión automática de purgado para proteger el disco del servidor.
-4. **Base de Datos Externa (`dev.db`):** Conexión de solo lectura (`sqlite3.OPEN_READONLY`) con el ranking activo de `soloq-challenge`.
+4. **Web del reto (HTTP):** `GET /api/v1/participants`, solo para saber qué PUUID no debe borrar la limpieza de caché. No se comparte ninguna base de datos.
 5. **Proxy Inverso & Servidor Web:** Nginx + SSL (Certbot) + gestor de procesos PM2 en servidor VPS Linux.
 
 ---
@@ -52,7 +52,9 @@ Para evitar pantallas de carga bloqueantes al consultar 5 jugadores simultáneam
 - **Variables de Entorno Clave:**
   - `PORT`: Puerto de escucha del backend.
   - `RIOT_API_KEY`: Clave de producción de Riot Games (`RGAPI-...`).
-  - `CHALLENGE_DB_PATH`: Ruta al archivo `dev.db` de soloq-challenge.
+  - `CHALLENGE_API_URL`: Endpoint de participantes del reto (por defecto `http://127.0.0.1:3002/api/v1/participants`).
+  - `CHALLENGE_EDITIONS`: Ediciones protegidas, separadas por comas (por defecto `2026,current`).
+  - `PRUNE_OK_FILE`: Marca de la última limpieza correcta (por defecto `/var/tmp/tracker-prune.ok`).
 
 ### 3.2 Esquema de Base de Datos Local (`backend/database.sqlite`)
 Gestionado a través de `backend/db.js` con el driver `sqlite3` y un wrapper de Promesas propio en modo `WAL` (`busy_timeout=5000`, `synchronous=NORMAL`, `journal_size_limit=67108864`):
@@ -99,6 +101,6 @@ El backend detecta de forma transparente a los bots de motores de búsqueda (`Go
   - PM2 gestiona el proceso `rift-tracker-backend` con auto-reinicio ante fallos (`pm2 restart rift-tracker-backend --update-env`).
   - Nginx redirige el tráfico HTTPS hacia el frontend compilado en `/var/www/tracker/` y enruta `/api/` hacia `http://localhost:5000`.
 - **Salvaguardas de Disco (8.7GB Bounded Storage):**
-  - Auto-purgado unificado (`pruneDatabaseCache` en `backend/server.js`, cada 15 min y tras descargas con cooldown de 5 min) con topes por tabla (`matches`: 8.000, `player_season_matches`: 150.000, `summoner_directory`: 50.000, `summoners`: 5.000, `player_ranks`: 25.000 y `<30d`, `player_season_champions`: 1.500), protección *fail-closed* de PUUIDs clave (`PROTECTED_PUUIDS_PATH` fuera de Git o `backend/protected-puuids.json`) y `db.all('PRAGMA incremental_vacuum(2000)')`.
+  - Auto-purgado unificado (`pruneDatabaseCache` en `backend/server.js`, cada 15 min y tras descargas con cooldown de 5 min) con topes por tabla (`matches`: 8.000, `player_season_matches`: 150.000, `summoner_directory`: 50.000, `summoners`: 5.000, `player_ranks`: 25.000 y `<30d`, `player_season_champions`: 1.500), protección *fail-closed* de PUUIDs clave (participantes del reto por HTTP, más `PROTECTED_PUUIDS_PATH` fuera de Git o `backend/protected-puuids.json`) y `db.all('PRAGMA incremental_vacuum(2000)')`.
   - Despliegue reproducible con `deploy/deploy.sh` (guarda de árbol limpio) y chequeo de solo lectura con `/usr/local/bin/tracker-health.sh` (`deploy/tracker-health.sh`).
   - La tabla `player_season_matches` almacena únicamente 12 columnas primitivas por participante, permitiendo conservar todo el año de partidas clasificatorias con un consumo marginal de almacenamiento.
